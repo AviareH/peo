@@ -79,6 +79,12 @@ class Calibration:
                     raise ValueError("ground_quad_left_forward_m must be [left_m, forward_m] rows ordered far "
                                      "left, far right, near right, near left (far rows further forward, "
                                      "left rows more positive). Check for swapped left/forward values")
+                # The pixels must follow the same order in the upright image,
+                # or the fit mirrors left and right and every turn is reversed.
+                (flx, fly), (frx, fry), (nrx, nry), (nlx, nly) = region
+                if not (flx < frx and nlx < nrx and max(fly, fry) < min(nry, nly)):
+                    raise ValueError("valid_image_quad_px must list pixels far left, far right, near right, "
+                                     "near left as seen in the image (far rows higher, left rows further left)")
                 matrix, _ = cv2.findHomography(region, ground, method=0)
                 if matrix is None:
                     raise ValueError("Could not fit a projection to the four floor corners")

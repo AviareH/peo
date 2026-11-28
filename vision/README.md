@@ -69,6 +69,14 @@ Before thresholding, a median filter (`TapeSettings.denoise`, 7 px at 640 wide) 
 
 ### Calibrate the mounted camera
 
+**Guided helper:** put four crosses on the floor, measure each from the turn centre, then run the command below. Click the crosses in the order shown (far left, far right, near right, near left), type the measurements, and it validates and saves `camera_calibration.json` (the old file is kept as a `.bak`). It then shows a 10 cm floor grid and the floor position under the mouse so you can check against a tape measure. Add `--verify` to check an existing file. It never sends motion.
+
+```powershell
+.\vision\.venv\Scripts\python.exe vision/calibrate.py --stream http://192.168.4.1/stream
+```
+
+The manual steps below explain what the helper fills in.
+
 Start with [`camera_calibration.json`](camera_calibration.json). It is prefilled for the ESP32's VGA stream at 640 × 480 with `--rotate 0` and the default `--max-width 960`. If you change those settings, copy the `[width, height]` pairs from `source_size` and `processed_size` in a tape run's frame record, and set `rotate` to match the run.
 
 1. Lock the camera mount. Put four marks on a level floor, around the patch where both tape edges should be tracked. **Put the marks on or just outside the two tape strips** (about ±0.47 m left/right on the 90 cm course) at a near and a far distance. Planning only uses cross-sections where *both* inside edges lie in this patch, so a patch narrower than the lane never produces a move. `--calibration-margin .5` trusts the fitted projection 50% beyond the measured patch as a stop-gap; check projected points against a tape measure first. For each list, fill the rows in this order: far left, far right, near right, near left as seen by the robot.
