@@ -30,6 +30,10 @@ def parse_args() -> argparse.Namespace:
                       help="Minimum visible space between strips, fraction of image width")
     tape.add_argument("--tape-gap-px", type=int, choices=[0, 2, 4, 6, 8], default=TapeSettings.gap_px)
     tape.add_argument("--calibration", type=Path, help="Tape image-to-ground calibration JSON")
+    tape.add_argument("--record-raw", action="store_true",
+                      help="Also save the unprocessed live camera frames as an AVI for later replay")
+    tape.add_argument("--record-dir", type=Path, default=Path(__file__).parent / "footage",
+                      help="Folder for --record-raw files (default: vision/footage)")
     tape.add_argument("--calibration-margin", type=float, default=0.,
                       help="Also trust the floor projection this fraction beyond the measured "
                            "calibration quad, e.g. .5 (default: 0, measured patch only)")
@@ -116,6 +120,8 @@ def parse_args() -> argparse.Namespace:
             parser.error("--stream must be an HTTP(S) URL")
         if args.video or args.start_seconds:
             parser.error("--stream cannot be combined with a video file or --start-seconds")
+    if args.record_raw and (args.method != "tape" or not args.stream):
+        parser.error("--record-raw requires --method tape and --stream")
     if args.stream_timeout_ms <= 0 or args.max_frame_age_ms <= 0:
         parser.error("Stream timeout and maximum frame age must be positive")
     if args.actuate is not None or args.actuate_encoders:

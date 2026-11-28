@@ -42,6 +42,8 @@ For the ESP32, connect as described above and run
 
 Omit `--preview` for headless processing. Q or Esc ends preview, and Space pauses recorded footage. Live tape preview continues consuming the newest frame. Without a matching calibration, the overlay shows **CALIBRATION REQUIRED**. A reliable pair still has an image target one third of the way along the sampled corridor. All proposals in this state have an empty action list.
 
+Add `--record-raw` to a live tape run to also save the unprocessed camera frames as `vision/footage/esp32_<time>_raw.avi` (change the folder with `--record-dir`). Replay it later with `vision/run.py vision/footage/<file>_raw.avi --method tape --calibration vision/camera_calibration.json --preview --debug` to see exactly what tape mode decided at each frame. Recordings are not committed.
+
 ### Tune detection on recordings
 
 1. Record the actual tape, floor, shadows and lighting with the intended camera settings. Start with `--tape-hsv-low 88 38 40 --tape-hsv-high 140 255 255`. OpenCV hue spans 0–179 and saturation/value span 0–255. The lower saturation and value limits help retain washed-out blue tape under glare; adjust hue and lower limits while watching which background pixels enter the mask.

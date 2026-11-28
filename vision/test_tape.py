@@ -674,6 +674,40 @@ class RunnerTests(unittest.TestCase):
             finally:
                 output.release()
 
+    def test_record_raw_saves_unprocessed_frames_that_replay_through_tape_mode(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        path = Path(directory.name)
+        argv = ["run", "--method", "tape", "--stream", "http://camera/stream", "--output-dir",
+                str(path / "out"), "--record-raw", "--record-dir", str(path / "footage"),
+                "--max-frames", "3"]
+        with patch.object(sys, "argv", argv):
+            args = parse_args()
+        frame = lane((80, 119), (80, 43))
+        source = MagicMock(received_at=10., frame_id=3, error="", drive_mode="MANUAL",
+                           get=MagicMock(return_value=0.))
+        source.read.return_value = (True, frame)
+        with (patch("tape_run.LiveCapture", return_value=source),
+              patch("tape_run.time.monotonic", MagicMock(return_value=10.01))):
+            run_tape(args, args.stream, MockProposalSink(MagicMock(return_value=10.01)))
+        recordings = list((path / "footage").glob("esp32_*_raw.avi"))
+        self.assertEqual(len(recordings), 1)
+        capture = cv2.VideoCapture(str(recordings[0]))
+        frames = []
+        while (result := capture.read())[0]:
+            frames.append(result[1])
+        capture.release()
+        self.assertEqual(len(frames), 3)
+        self.assertEqual(frames[0].shape, frame.shape)
+        self.assertEqual(detect_tape(frames[0], TapeSettings()).status,
+                         detect_tape(frame, TapeSettings()).status)
+        records = [json.loads(s) for s in next((path / "out").glob("*.jsonl")).read_text().splitlines()]
+        self.assertEqual(records[1]["type"], "raw_recording")
+
+        with patch.object(sys, "argv", ["run", "--method", "tape", "--record-raw"]), \
+                self.assertRaises(SystemExit):
+            parse_args()  # recording needs a live stream
+
     def run_live(self, mode):
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)

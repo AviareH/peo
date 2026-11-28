@@ -38,6 +38,8 @@ def run_tape(args, source, sink=None):
     log = None
     count = 0
     recovery = SingleLineRecovery()
+    raw_writer = raw_path = None
+    recorded = 0
     with ExitStack() as resources:
         if actuate:
             from esp32_drive import Esp32DriveSink
@@ -75,7 +77,27 @@ def run_tape(args, source, sink=None):
             resources.callback(capture.release)
             fps, raw = start_capture(capture, args.start_seconds, live=live, auto_orientation=False)
             writer = None
+            if args.record_raw:
+                # Unprocessed camera frames (before rotate/resize), so the file
+                # replays through tape mode exactly like the live stream.
+                args.record_dir.mkdir(parents=True, exist_ok=True)
+                raw_path = args.record_dir / f"{name.stem}_raw.avi"
+                if raw_path.exists():
+                    raise ValueError(f"Raw recording already exists: {raw_path}")
+                raw_size = raw.shape[1::-1]
+                raw_writer = cv2.VideoWriter(str(raw_path), cv2.VideoWriter_fourcc(*"MJPG"),
+                                             fps, raw_size)
+                resources.callback(raw_writer.release)
+                if not raw_writer.isOpened():
+                    raise ValueError("Cannot create raw recording")
+                write_record(log, type="raw_recording", path=str(raw_path), nominal_fps=fps)
+                print(f"Recording raw camera frames to {raw_path}")
             while True:
+                if raw_writer is not None:
+                    if raw.shape[1::-1] != raw_size:
+                        raise ValueError("Camera image size changed during raw recording")
+                    raw_writer.write(raw)
+                    recorded += 1
                 received = capture.received_at if live else time.monotonic()
                 frame_id = capture.frame_id if live else count
                 reason = "processing_failure"
@@ -192,3 +214,5 @@ def run_tape(args, source, sink=None):
                              proposal=asdict(stopped))
     mode = "LIVE ACTUATION AVAILABLE" if actuate else "DRY RUN / NOT SENT"
     print(f"Processed {count} tape frames. {mode}\nVideo: {video_path}\nLog: {log_path}")
+    if raw_path is not None:
+        print(f"Raw recording ({recorded} frames): {raw_path}")
