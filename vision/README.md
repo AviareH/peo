@@ -44,6 +44,20 @@ Omit `--preview` for headless processing. Q or Esc ends preview, and Space pause
 
 Add `--record-raw` to a live tape run to also save the unprocessed camera frames as `vision/footage/esp32_<time>_raw.avi` (change the folder with `--record-dir`). Replay it later with `vision/run.py vision/footage/<file>_raw.avi --method tape --calibration vision/camera_calibration.json --preview --debug` to see exactly what tape mode decided at each frame. Recordings are not committed.
 
+### Top-down planner for corners (`--tape-planner ground`)
+
+The default image planner needs both strips to reach the bottom of the picture, so it loses the lane near corners, where the low camera often sees one side line, the line crossing in front, or only the bend. `--tape-planner ground` uses the camera calibration to project the tape onto the floor, finds straight tape segments in metres and uses the course layout (90 cm lane, square 90° corners):
+
+* **follow**: aim at the lane centre 0.8 m ahead. With one side line visible, the centre is 45 cm in from it.
+* **approach**: a line crossing the lane ahead is a corner. The open side is where a side line stops short or the next corner's line starts; the side whose line runs into the crossing is closed. Evidence is accumulated over frames. The robot drives to the pivot, half a lane before the crossing line.
+* **turn**: at the pivot it turns in place, up to `--max-turn-deg` per move, until the new lane is straight ahead, then follows again. If the direction is unclear near the pivot it stops (`corner_direction_unknown`).
+
+With `--debug`, the right panel is the top-down map: green lines along the lane, magenta crossing lines, the yellow lane centre, an orange pivot marker and the planned move. Calibration is required.
+
+```powershell
+.\vision\.venv\Scripts\python.exe vision\run.py --stream http://192.168.4.1/stream --method tape --tape-planner ground --calibration vision\camera_calibration.json --preview --debug
+```
+
 ### Tune detection on recordings
 
 1. Record the actual tape, floor, shadows and lighting with the intended camera settings. Start with `--tape-hsv-low 88 38 40 --tape-hsv-high 140 255 255`. OpenCV hue spans 0–179 and saturation/value span 0–255. The lower saturation and value limits help retain washed-out blue tape under glare; adjust hue and lower limits while watching which background pixels enter the mask.

@@ -30,6 +30,9 @@ def parse_args() -> argparse.Namespace:
                       help="Minimum visible space between strips, fraction of image width")
     tape.add_argument("--tape-gap-px", type=int, choices=[0, 2, 4, 6, 8], default=TapeSettings.gap_px)
     tape.add_argument("--calibration", type=Path, help="Tape image-to-ground calibration JSON")
+    tape.add_argument("--tape-planner", choices=["image", "ground"], default="image",
+                      help="image: original two-line image tracker. ground: top-down planner for the "
+                           "90 cm square-cornered course; handles single lines and corners (needs --calibration)")
     tape.add_argument("--record-raw", action="store_true",
                       help="Also save the unprocessed live camera frames as an AVI for later replay")
     tape.add_argument("--record-dir", type=Path, default=Path(__file__).parent / "footage",

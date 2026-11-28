@@ -7,7 +7,7 @@ from drawing import draw_text
 
 
 def render_tape(frame, route, proposal, cal, cfg, processing_ms, age_ms, debug, armed=False,
-                can_arm=False):
+                can_arm=False, side_panel=None):
     height, width = frame.shape[:2]
     overlay = frame.copy()
     if route is not None:
@@ -42,8 +42,13 @@ def render_tape(frame, route, proposal, cal, cfg, processing_ms, age_ms, debug, 
         if origin:
             cv2.drawMarker(overlay, tuple(map(round, origin)), (255, 255, 255))
     if debug:
-        mask = route.mask if route is not None else np.zeros((height, width), np.uint8)
-        overlay = np.hstack((frame, overlay, cv2.cvtColor(mask, cv2.COLOR_GRAY2BGR)))
+        if side_panel is not None:
+            scale = height / side_panel.shape[0]
+            panel = cv2.resize(side_panel, (max(2, round(side_panel.shape[1] * scale)) // 2 * 2, height))
+        else:
+            mask = route.mask if route is not None else np.zeros((height, width), np.uint8)
+            panel = cv2.cvtColor(mask, cv2.COLOR_GRAY2BGR)
+        overlay = np.hstack((frame, overlay, panel))
     if overlay.shape[1] < 600:
         scaled_height = max(2, round(overlay.shape[0] * 300 / overlay.shape[1]) * 2)
         overlay = cv2.resize(overlay, (600, scaled_height))

@@ -18,6 +18,7 @@ from tape import detect_tape
 from tape_geometry import Calibration
 from tape_proposal import MockProposalSink, Proposal, SingleLineRecovery, propose
 from tape_view import render_tape
+from tape_ground import GroundPlanner, render_birdseye, to_proposal, to_tape_route
 from video_io import PREVIEW_TITLE, open_preview, output_paths, prepare, preview_key, start_capture
 
 
@@ -38,6 +39,7 @@ def run_tape(args, source, sink=None):
     log = None
     count = 0
     recovery = SingleLineRecovery()
+    ground = GroundPlanner() if args.tape_planner == "ground" else None
     raw_writer = raw_path = None
     recorded = 0
     with ExitStack() as resources:
@@ -70,7 +72,8 @@ def run_tape(args, source, sink=None):
                          expected_geometry=dict(source_size=cal.source_size, processed_size=cal.processed_size,
                                                 rotate=cal.rotate) if cal else None,
                          calibration_error=detail, rotate=args.rotate, max_width=args.max_width,
-                         debug=args.debug, start_seconds=args.start_seconds)
+                         debug=args.debug, start_seconds=args.start_seconds,
+                         tape_planner=args.tape_planner)
             reason = "source_failure"
             capture = (LiveCapture(source, args.stream_timeout_ms, args.max_frame_age_ms)
                        if live else cv2.VideoCapture(str(source)))
@@ -109,13 +112,21 @@ def run_tape(args, source, sink=None):
                     calibration = "valid" if cal.matches(source_size, size, args.rotate) else "incompatible"
                 base = Proposal(f"{run_id}:{frame_id}", frame_id, received,
                                 received + args.max_frame_age_ms / 1000, calibration)
-                route = None
-                if base.fresh_at(time.monotonic()):
+                route = ground_route = None
+                if base.fresh_at(time.monotonic()) and ground is not None:
+                    ground_route = ground.update(frame, cal if calibration == "valid" else None,
+                                                 args.tape_settings, args.step_limits)
+                    candidate = to_proposal(base, ground_route, ground._projector)
+                    route = to_tape_route(ground_route, ground._projector)
+                elif base.fresh_at(time.monotonic()):
                     route = detect_tape(frame, args.tape_settings)
                     candidate = propose(base, route, cal, args.step_limits)
                     candidate = recovery.apply(candidate, route)
                 else:
                     candidate = base.stop("stale_frame")
+                side_panel = None
+                if args.debug and ground_route is not None and ground._projector is not None:
+                    side_panel = render_birdseye(ground_route, ground._projector, args.step_limits)
                 now = time.monotonic()
                 processing_ms = (time.perf_counter() - started) * 1000
                 if not candidate.fresh_at(now):
@@ -123,7 +134,7 @@ def run_tape(args, source, sink=None):
                 drive_mode = capture.drive_mode if live else None
                 overlay = render_tape(frame, route, candidate, cal, args.tape_settings,
                                       processing_ms, (now-received)*1000, args.debug, armed,
-                                      actuate and args.preview)
+                                      actuate and args.preview, side_panel)
                 if writer is None:
                     output_size = overlay.shape[1::-1]
                     writer = cv2.VideoWriter(str(video_path), cv2.VideoWriter_fourcc(*"mp4v"),
@@ -162,7 +173,8 @@ def run_tape(args, source, sink=None):
                 stop_changed = not published.actions and published != candidate
                 if stop_changed or armed != was_armed:
                     overlay = render_tape(frame, route, published, cal, args.tape_settings,
-                                          processing_ms, age_ms, args.debug, armed, actuate and args.preview)
+                                          processing_ms, age_ms, args.debug, armed, actuate and args.preview,
+                                          side_panel)
                     if live:
                         draw_drive_mode(overlay, drive_mode)
                     if args.preview:
@@ -185,6 +197,12 @@ def run_tape(args, source, sink=None):
                              left_edge_px=route.left_edge if route else (),
                              right_edge_px=route.right_edge if route else (),
                              image_target_px=route.image_target if route else None,
+                             ground=None if ground_route is None else dict(
+                                 mode=ground_route.mode, heading_deg=None if ground_route.heading is None
+                                 else round(math.degrees(ground_route.heading), 2),
+                                 centre_m=ground_route.centre, crossing_ahead_m=ground_route.cross_ahead,
+                                 turn_dir=ground_route.turn_dir,
+                                 segments_m=[(s.a, s.b) for s in ground_route.segments]),
                              proposal=asdict(published))
                 writer.write(overlay)
                 count += 1
