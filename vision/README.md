@@ -44,6 +44,19 @@ Omit `--preview` for headless processing. Q or Esc ends preview, and Space pause
 
 Add `--record-raw` to a live tape run to also save the unprocessed camera frames as `vision/footage/esp32_<time>_raw.avi` (change the folder with `--record-dir`). Replay it later with `vision/run.py vision/footage/<file>_raw.avi --method tape --calibration vision/camera_calibration.json --preview --debug` to see exactly what tape mode decided at each frame. Recordings are not committed.
 
+### Black box for autonomous runs
+
+Every live tape run with `--actuate-encoders` or `--actuate` records a black box in `vision/outputs/blackbox/esp32_<time>_blackbox.jsonl`. Add `--blackbox` to record one during a dry run too. On one shared clock it logs what vision decided each frame (reason, turn, drive, armed), every packet sent to the ESP32 and every reply (move number, requested turn/drive, RUNNING/DONE/STOPPED/FAULT), and both encoder counts from `http://192.168.4.1:81/encoders` 20 times a second. The run's detections log names its black box file.
+
+Turn a recording into a report (written next to it as `.html`; with no file it uses the newest):
+
+```powershell
+.\vision\.venv\Scripts\python.exe vision\blackbox_view.py
+.\vision\.venv\Scripts\python.exe vision\blackbox_view.py vision\outputs\blackbox\esp32_..._blackbox.jsonl --counts-per-metre 15900 --track-mm 210
+```
+
+The report has a row per move: what was requested, the result, how long it took, each wheel's measured travel, the measured distance or encoder-implied turn and its error, how far the robot coasted after the board said it was done, veer on drives, and the camera frame and reason that triggered it. A timeline plots both wheels with each move shaded; hover a band for details. Warnings at the top flag an unreachable encoder page or sensors that were not ready. Travel is counted until the robot settles (up to 1 s) or the next move starts; tape mode starts the next move as soon as the board is done and a fresh frame arrives, so some coasting can overlap the next move. Pass the counts per metre and track width that match the flashed firmware.
+
 ### Top-down planner for corners (`--tape-planner ground`)
 
 The default image planner needs both strips to reach the bottom of the picture, so it loses the lane near corners, where the low camera often sees one side line, the line crossing in front, or only the bend. `--tape-planner ground` uses the camera calibration to project the tape onto the floor, finds straight tape segments in metres and uses the course layout (90 cm lane, square 90° corners):

@@ -33,6 +33,9 @@ def parse_args() -> argparse.Namespace:
     tape.add_argument("--tape-planner", choices=["image", "ground"], default="image",
                       help="image: original two-line image tracker. ground: top-down planner for the "
                            "90 cm square-cornered course; handles single lines and corners (needs --calibration)")
+    tape.add_argument("--blackbox", action="store_true",
+                      help="Record vision commands, ESP32 replies and encoder counts for a live run "
+                           "(always on with --actuate/--actuate-encoders)")
     tape.add_argument("--record-raw", action="store_true",
                       help="Also save the unprocessed live camera frames as an AVI for later replay")
     tape.add_argument("--record-dir", type=Path, default=Path(__file__).parent / "footage",

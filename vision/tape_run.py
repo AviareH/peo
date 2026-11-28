@@ -18,6 +18,7 @@ from tape import detect_tape
 from tape_geometry import Calibration
 from tape_proposal import MockProposalSink, Proposal, SingleLineRecovery, propose
 from tape_view import render_tape
+from blackbox import action_summary
 from tape_ground import GroundPlanner, render_birdseye, to_proposal, to_tape_route
 from video_io import PREVIEW_TITLE, open_preview, output_paths, prepare, preview_key, start_capture
 
@@ -43,9 +44,21 @@ def run_tape(args, source, sink=None):
     raw_writer = raw_path = None
     recorded = 0
     with ExitStack() as resources:
+        blackbox = None
+        if live and (actuate or args.blackbox):
+            from blackbox import BlackBox
+            stamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
+            blackbox = BlackBox(args.output_dir / "blackbox" / f"esp32_{stamp}_blackbox.jsonl",
+                                urlsplit(source).hostname)
+            # Registered first so it closes last, after the final STOP is sent and logged.
+            resources.callback(blackbox.close)
+            blackbox.record("note", event="start", actuation=actuate, encoders=bool(args.actuate_encoders),
+                            planner=args.tape_planner, step_limits=asdict(args.step_limits))
+            print(f"Black box: {blackbox.path}")
         if actuate:
             from esp32_drive import Esp32DriveSink
-            sink = Esp32DriveSink(urlsplit(source).hostname, *(args.actuate or ()))
+            sink = Esp32DriveSink(urlsplit(source).hostname, *(args.actuate or ()),
+                                  recorder=blackbox.record if blackbox else None)
             resources.callback(sink.close)
         elif sink is None:
             sink = MockProposalSink()
@@ -73,7 +86,8 @@ def run_tape(args, source, sink=None):
                                                 rotate=cal.rotate) if cal else None,
                          calibration_error=detail, rotate=args.rotate, max_width=args.max_width,
                          debug=args.debug, start_seconds=args.start_seconds,
-                         tape_planner=args.tape_planner)
+                         tape_planner=args.tape_planner,
+                         blackbox_file=str(blackbox.path) if blackbox else None)
             reason = "source_failure"
             capture = (LiveCapture(source, args.stream_timeout_ms, args.max_frame_age_ms)
                        if live else cv2.VideoCapture(str(source)))
@@ -170,6 +184,12 @@ def run_tape(args, source, sink=None):
                 else:
                     published = sink.publish(candidate)
                 age_ms = (time.monotonic()-received)*1000
+                if blackbox is not None:
+                    blackbox.record("frame", frame=frame_id, received=round(received, 4), armed=armed,
+                                    drive_mode=drive_mode, status=published.status, reason=published.reason,
+                                    detection=published.detection, **action_summary(published.actions),
+                                    target_m=published.target_left_forward_m,
+                                    ground_mode=ground_route.mode if ground_route is not None else None)
                 stop_changed = not published.actions and published != candidate
                 if stop_changed or armed != was_armed:
                     overlay = render_tape(frame, route, published, cal, args.tape_settings,
