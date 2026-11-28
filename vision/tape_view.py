@@ -64,13 +64,17 @@ def render_tape(frame, route, proposal, cal, cfg, processing_ms, age_ms, debug, 
     evidence = f"{detection}   |   heuristic quality {proposal.quality_heuristic:.2f}"
     movement = f"CV: STOP  {proposal.reason}"
     if proposal.actions:
-        turn = proposal.actions[0]
-        side = "LEFT" if turn.angle_rad > 0 else "RIGHT"
-        turning = f"TURN {side} {abs(np.degrees(turn.angle_rad)):.1f} deg"
+        action = proposal.actions[0]
         if len(proposal.actions) == 2:
-            forward = f"FORWARD {proposal.actions[1].distance_m * 1000:.0f} mm"
+            turn, drive = proposal.actions
+            turning = f"TURN {'LEFT' if turn.angle_rad > 0 else 'RIGHT'} {abs(np.degrees(turn.angle_rad)):.1f} deg"
+            forward = f"FORWARD {drive.distance_m * 1000:.0f} mm"
             movement = f"CV: {turning}, then {forward}" if turn.angle_rad else f"CV: {forward}"
+        elif action.kind == "DRIVE":
+            movement = f"CV: FORWARD {action.distance_m * 1000:.0f} mm"
         else:
+            side = "LEFT" if action.angle_rad > 0 else "RIGHT"
+            turning = f"TURN {side} {abs(np.degrees(action.angle_rad)):.1f} deg"
             movement = f"CV: {turning} in place"
             if proposal.reason == "estimated_edge_turn":
                 movement += " (estimated)"
@@ -94,9 +98,13 @@ def render_tape(frame, route, proposal, cal, cfg, processing_ms, age_ms, debug, 
         cv2.arrowedLine(footer, origin, (origin[0]-round(left*scale), origin[1]-round(forward*scale)),
                         (255, 0, 255), 2)
     elif len(proposal.actions) == 1:
-        angle = proposal.actions[0].angle_rad
-        heading = (origin[0] - round(48 * np.sin(angle)), origin[1] - round(48 * np.cos(angle)))
-        cv2.arrowedLine(footer, origin, heading, (255, 0, 255), 2)
+        action = proposal.actions[0]
+        if action.kind == "TURN":
+            heading = (origin[0] - round(48 * np.sin(action.angle_rad)),
+                       origin[1] - round(48 * np.cos(action.angle_rad)))
+            cv2.arrowedLine(footer, origin, heading, (255, 0, 255), 2)
+        elif action.kind == "DRIVE":
+            cv2.arrowedLine(footer, origin, (origin[0], origin[1]-48), (255, 0, 255), 2)
     cv2.circle(footer, origin, 3, (255, 255, 255), -1)
     draw_text(footer, "turn centre", (origin[0]-40, 94), .42)
     if footer_width < overlay.shape[1]:

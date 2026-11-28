@@ -5,6 +5,8 @@ import math
 import socket
 from time import monotonic
 
+from tape_proposal import Drive, Turn
+
 
 VISION_TIMEOUT_S = .25
 MAX_PHASE_MS = 1500
@@ -124,12 +126,12 @@ class Esp32DriveSink:
                 move = self._pending
         elif (self._state in ("IDLE", "DONE", "STOPPED") and
               proposal.received_monotonic_s > max(self._last_frame, self._ready_after)):
-            turn = proposal.actions[0]
-            drive = proposal.actions[1] if len(proposal.actions) == 2 else None
-            turn_value = turn.angle_rad * self._turn_scale
+            turn = next((action for action in proposal.actions if isinstance(action, Turn)), None)
+            drive = next((action for action in proposal.actions if isinstance(action, Drive)), None)
+            turn_value = turn.angle_rad * self._turn_scale if turn else 0.
             drive_value = drive.distance_m * self._drive_scale if drive else 0.
             max_turn, max_drive = (700, 300) if self._encoder else (MAX_PHASE_MS, MAX_PHASE_MS)
-            valid_motion = .5 < drive_value <= max_drive if drive else abs(turn_value) > .5
+            valid_motion = ((.5 < drive_value <= max_drive) if drive else abs(turn_value) > .5)
             if (math.isfinite(turn_value) and abs(turn_value) <= max_turn and
                     math.isfinite(drive_value) and valid_motion):
                 start_before = min(proposal.expires_monotonic_s,
@@ -143,7 +145,7 @@ class Esp32DriveSink:
         if fresh:
             self._last_frame = max(self._last_frame, proposal.received_monotonic_s)
         self._send(now, move)
-        if proposal.status == "PROPOSED" and proposal.reason != "estimated_edge_turn":
+        if proposal.status == "PROPOSED" and proposal.reason == "dry_run":
             return replace(proposal, reason="calibrated")
         return proposal
 

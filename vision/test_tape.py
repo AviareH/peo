@@ -14,9 +14,10 @@ import cv2
 import numpy as np
 
 from cli import parse_args
-from tape import TapeSettings, detect_tape
+from tape import TapeRoute, TapeSettings, detect_tape
 from tape_geometry import Calibration, StepLimits, plan_between_edges, plan_step
-from tape_proposal import MockProposalSink, Proposal, propose
+from tape_proposal import (Drive, MockProposalSink, Proposal, SingleLineRecovery, Turn,
+                           propose)
 from tape_run import run_tape
 from tape_view import render_tape
 
@@ -43,6 +44,18 @@ def synthetic_calibration():
 
 
 class DetectionTests(unittest.TestCase):
+    def test_glare_tolerant_defaults_detect_washed_out_blue(self):
+        cfg = TapeSettings()
+        self.assertEqual(cfg.hsv_low, (88, 38, 40))
+        self.assertEqual(cfg.hsv_high, (140, 255, 255))
+        self.assertEqual(cfg.gap_px, 4)
+        self.assertEqual(cfg.min_extent, .15)
+        frame = np.zeros((120, 160, 3), np.uint8)
+        cv2.line(frame, (54, 119), (54, 42), (230, 190, 190), 5)
+        route = detect_tape(frame, cfg)
+        self.assertEqual(route.status, "missing_boundary_pair")
+        self.assertEqual(route.visible_side, -1)
+
     def test_ordered_centres_on_straight_offset_diagonal_and_curved_strips(self):
         for xs in ((80, 80, 80), (61, 61, 61), (80, 67, 54), (85, 56, 80)):
             with self.subTest(xs=xs):
@@ -105,12 +118,91 @@ class DetectionTests(unittest.TestCase):
         self.assertEqual(detect_tape(frame, TapeSettings()).status, "ambiguous_split_boundary")
 
     def test_single_strip_and_pair_on_same_side_stop(self):
-        for frame in (strip((50, 119), (50, 42)), strip((110, 119), (110, 42)),
-                      lane((38, 119), (38, 42))):
+        for frame, visible_side in ((strip((50, 119), (50, 42)), -1),
+                                    (strip((110, 119), (110, 42)), 1)):
             route = detect_tape(frame, TapeSettings())
             self.assertEqual(route.status, "missing_boundary_pair")
+            self.assertEqual(route.visible_side, visible_side)
             self.assertFalse(route.points)
+        same_side = detect_tape(lane((38, 119), (38, 42)), TapeSettings())
+        self.assertEqual(same_side.status, "missing_boundary_pair")
+        self.assertEqual(same_side.visible_side, 0)
 
+    def test_single_short_strip_sets_side_down_to_short_extent(self):
+        frame = np.zeros((120, 160, 3), np.uint8)
+        cv2.rectangle(frame, (50, 101), (54, 110), (255, 0, 0), -1)
+        route = detect_tape(frame, TapeSettings())
+        self.assertEqual(route.status, "missing_boundary_pair")
+        self.assertEqual(route.visible_side, -1)
+
+
+class SingleLineRecoveryTests(unittest.TestCase):
+    def setUp(self):
+        self.recovery = SingleLineRecovery()
+        self.proposal = Proposal("run:1", 1, 1., 2., "valid", status="PROPOSED",
+                                 actions=(Turn(.05), Drive(.15)))
+        self.image = np.zeros((2, 2), np.uint8)
+
+    def route(self, status, visible_side=0):
+        return TapeRoute(status, self.image, self.image, visible_side=visible_side)
+
+    def test_two_boundaries_probe_turn_then_recovered_boundaries_reset(self):
+        tracked = self.route("tracked")
+        self.recovery.missing_side = 1
+        self.recovery.probed_straight = True
+        self.assertIs(self.recovery.apply(self.proposal, tracked), self.proposal)
+        self.assertEqual((self.recovery.missing_side, self.recovery.probed_straight), (0, False))
+
+        one_left = self.route("missing_boundary_pair", -1)
+        probe = self.recovery.apply(self.proposal, one_left)
+        self.assertEqual((probe.status, probe.reason), ("PROPOSED", "single_line_probe_straight"))
+        self.assertEqual(probe.actions, (Drive(.10),))
+        self.assertEqual((self.recovery.missing_side, self.recovery.probed_straight), (1, True))
+
+        search = self.recovery.apply(self.proposal, one_left)
+        self.assertEqual((search.status, search.reason), ("PROPOSED", "single_line_turn_to_find"))
+        self.assertEqual(search.actions, (Turn(math.radians(15)),))
+
+        self.assertIs(self.recovery.apply(self.proposal, tracked), self.proposal)
+        self.assertEqual((self.recovery.missing_side, self.recovery.probed_straight), (0, False))
+        self.assertEqual(self.recovery.apply(self.proposal, one_left).actions, (Drive(.10),))
+
+    def test_changed_missing_side_reprobes_and_stop_conditions_reset_state(self):
+        one_left = self.route("missing_boundary_pair", -1)
+        one_right = self.route("missing_boundary_pair", 1)
+        self.recovery.apply(self.proposal, one_left)
+        self.assertEqual(self.recovery.apply(self.proposal, one_right).actions, (Drive(.10),))
+        self.assertEqual(self.recovery.missing_side, -1)
+
+        no_line = self.route("missing_boundary_pair")
+        stopped = self.proposal.stop("missing_boundary_pair")
+        self.assertIs(self.recovery.apply(stopped, no_line), stopped)
+        self.assertEqual((self.recovery.missing_side, self.recovery.probed_straight), (0, False))
+
+        uncalibrated = replace(self.proposal, calibration="invalid")
+        invalid_stop = self.recovery.apply(uncalibrated, one_left)
+        self.assertEqual((invalid_stop.status, invalid_stop.actions), ("STOP", ()))
+        self.assertFalse(self.recovery.probed_straight)
+
+    def test_recovery_parameters_are_configurable(self):
+        recovery = SingleLineRecovery(probe_step_m=.07, search_turn_deg=10)
+        route = self.route("missing_boundary_pair", 1)
+        self.assertEqual(recovery.apply(self.proposal, route).actions, (Drive(.07),))
+        self.assertEqual(recovery.apply(self.proposal, route).actions, (Turn(-math.radians(10)),))
+
+    def test_single_actions_render_as_forward_and_in_place_turn(self):
+        frame = strip((50, 119), (50, 42))
+        route = detect_tape(frame, TapeSettings())
+        probe = self.recovery.apply(self.proposal, route)
+        search = self.recovery.apply(self.proposal, route)
+        for candidate, expected in ((probe, "CV: FORWARD 100 mm"),
+                                    (search, "CV: TURN LEFT 15.0 deg in place")):
+            with self.subTest(expected=expected), patch("tape_view.draw_text") as draw:
+                render_tape(frame, route, candidate, None, TapeSettings(), 0, 0, False)
+            self.assertIn(expected, [call.args[1] for call in draw.call_args_list])
+
+
+class DetectionEdgeTests(unittest.TestCase):
     def test_single_outside_elbow_suggests_an_in_place_turn(self):
         frame = strip((159, 119), (119, 72), (0, 72))
         for direction, image in ((-1, frame), (1, cv2.flip(frame, 1))):
@@ -454,6 +546,45 @@ class RunnerTests(unittest.TestCase):
                                 (["--max-step-m", ".50"], .50)):
             with self.subTest(flags=flags), patch.object(sys, "argv", common + flags):
                 self.assertAlmostEqual(parse_args().step_limits.max_step_m, distance)
+
+    def test_glare_defaults_and_stream_timeout(self):
+        argv = ["run.py", "--method", "tape", "--stream", "http://camera/stream"]
+        with patch.object(sys, "argv", argv):
+            args = parse_args()
+        self.assertEqual(args.stream_timeout_ms, 8000)
+        self.assertEqual(args.tape_settings.hsv_low, (88, 38, 40))
+        self.assertEqual(args.tape_settings.hsv_high, (140, 255, 255))
+        self.assertEqual(args.tape_settings.gap_px, 4)
+        self.assertEqual(args.tape_settings.min_extent, .15)
+
+    def test_jsonl_records_single_line_probe_then_turn(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory)
+            config = path / "cal.json"
+            config.write_text(json.dumps(synthetic_calibration()))
+            source = path / "camera.avi"
+            argv = ["run.py", str(source), "--method", "tape", "--calibration", str(config),
+                    "--max-frames", "2", "--output-dir", str(path)]
+            with patch.object(sys, "argv", argv):
+                args = parse_args()
+
+            frame = strip((50, 119), (50, 42))
+            capture = MagicMock()
+            capture.isOpened.return_value = True
+            capture.set.return_value = True
+            capture.get.side_effect = lambda prop: 30. if prop == cv2.CAP_PROP_FPS else 0.
+            capture.read.side_effect = [(True, frame), (True, frame)]
+            with patch("tape_run.cv2.VideoCapture", return_value=capture):
+                run_tape(args, source)
+
+            records = [json.loads(line) for line in next(path.glob("*.jsonl")).read_text().splitlines()]
+            frames = [record for record in records if record["type"] == "frame"]
+            self.assertEqual([frame["visible_side"] for frame in frames], [-1, -1])
+            self.assertEqual(frames[0]["proposal"]["reason"], "single_line_probe_straight")
+            self.assertEqual(frames[0]["proposal"]["actions"][0]["kind"], "DRIVE")
+            self.assertEqual(frames[1]["proposal"]["reason"], "single_line_turn_to_find")
+            self.assertEqual(frames[1]["proposal"]["actions"][0]["kind"], "TURN")
+            self.assertGreater(frames[1]["proposal"]["actions"][0]["angle_rad"], 0)
 
     def test_replay_picker_opens_in_footage_and_hands_selection_to_tape_mode(self):
         from run import run

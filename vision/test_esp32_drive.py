@@ -142,3 +142,12 @@ class DriveSinkTests(unittest.TestCase):
         self.assertEqual(self.sink.publish(estimate).reason, "estimated_edge_turn")
         self.assertTrue(self.socket.send.call_args.args[0].startswith(b"ENC,"))
         self.assertEqual(self.sent()[3:], (-209, 0))
+
+    def test_single_drive_probe_is_sent_straight_and_keeps_its_reason(self):
+        self.arm()
+        self.now += .04
+        probe = Proposal("run:frame", 1, self.now - .01, self.now + 1, "valid",
+                         status="PROPOSED", reason="single_line_probe_straight",
+                         actions=(Drive(.10),))
+        self.assertEqual(self.sink.publish(probe).reason, "single_line_probe_straight")
+        self.assertEqual(self.sent()[3:], (0, 200))

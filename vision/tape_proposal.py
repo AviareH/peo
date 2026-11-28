@@ -23,6 +23,54 @@ class Drive:
     kind: str = field(default="DRIVE", init=False)
 
 
+@dataclass
+class SingleLineRecovery:
+    probe_step_m: float = .10
+    search_turn_deg: float = 15.0
+    missing_side: int = field(default=0, init=False)
+    probed_straight: bool = field(default=False, init=False)
+
+    def __post_init__(self):
+        if not math.isfinite(self.probe_step_m) or self.probe_step_m <= 0:
+            raise ValueError("probe_step_m must be positive and finite")
+        if not math.isfinite(self.search_turn_deg) or self.search_turn_deg <= 0:
+            raise ValueError("search_turn_deg must be positive and finite")
+
+    def reset(self) -> None:
+        self.missing_side = 0
+        self.probed_straight = False
+
+    def apply(self, proposal: "Proposal", route: TapeRoute) -> "Proposal":
+        if route.status == "tracked":
+            self.reset()
+            return proposal
+
+        if route.status != "missing_boundary_pair":
+            self.reset()
+            return proposal
+
+        if route.visible_side not in (-1, 1) or proposal.calibration != "valid":
+            self.reset()
+            if proposal.status == "STOP" and not proposal.actions:
+                return proposal
+            return proposal.stop(proposal.reason)
+
+        missing_side = -route.visible_side
+        if missing_side != self.missing_side:
+            self.missing_side = missing_side
+            self.probed_straight = False
+
+        if not self.probed_straight:
+            self.probed_straight = True
+            return replace(proposal, status="PROPOSED", reason="single_line_probe_straight",
+                           actions=(Drive(self.probe_step_m),),
+                           target_px=None, target_left_forward_m=None)
+
+        return replace(proposal, status="PROPOSED", reason="single_line_turn_to_find",
+                       actions=(Turn(missing_side * math.radians(self.search_turn_deg)),),
+                       target_px=None, target_left_forward_m=None)
+
+
 @dataclass(frozen=True)
 class Proposal:
     proposal_id: str

@@ -16,7 +16,7 @@ from drawing import draw_drive_mode
 from live_capture import LiveCapture
 from tape import detect_tape
 from tape_geometry import Calibration
-from tape_proposal import MockProposalSink, Proposal, propose
+from tape_proposal import MockProposalSink, Proposal, SingleLineRecovery, propose
 from tape_view import render_tape
 from video_io import PREVIEW_TITLE, open_preview, output_paths, prepare, preview_key, start_capture
 
@@ -37,6 +37,7 @@ def run_tape(args, source, sink=None):
     reason = "processing_failure"
     log = None
     count = 0
+    recovery = SingleLineRecovery()
     with ExitStack() as resources:
         if actuate:
             from esp32_drive import Esp32DriveSink
@@ -89,6 +90,7 @@ def run_tape(args, source, sink=None):
                 if base.fresh_at(time.monotonic()):
                     route = detect_tape(frame, args.tape_settings)
                     candidate = propose(base, route, cal, args.step_limits)
+                    candidate = recovery.apply(candidate, route)
                 else:
                     candidate = base.stop("stale_frame")
                 now = time.monotonic()
@@ -152,6 +154,7 @@ def run_tape(args, source, sink=None):
                              frame_age_ms=round(age_ms, 3), processing_ms=round(processing_ms, 3),
                              evidence=asdict(route.evidence) if route else None,
                              centreline_px=route.points if route else (),
+                             visible_side=route.visible_side if route else 0,
                              turn_direction=route.turn_direction if route else 0,
                              approach_end=route.approach_end if route else None,
                              turn_arm_px=route.turn_arm if route else (),

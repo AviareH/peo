@@ -8,14 +8,14 @@ import numpy as np
 
 @dataclass(frozen=True)
 class TapeSettings:
-    hsv_low: tuple[int, int, int] = (95, 85, 45)
-    hsv_high: tuple[int, int, int] = (135, 255, 255)
+    hsv_low: tuple[int, int, int] = (88, 38, 40)
+    hsv_high: tuple[int, int, int] = (140, 255, 255)
     roi_top: float = .35
     near_y: float = .80
     min_area: float = .002
-    min_extent: float = .22
+    min_extent: float = .15
     max_width: float = .20
-    gap_px: int = 2
+    gap_px: int = 4
     min_lane_width: float = .08  # inner-edge separation / prepared image width
 
     def __post_init__(self):
@@ -55,6 +55,7 @@ class TapeRoute:
     turn_arm: tuple[tuple[int, int], ...] = ()  # observed pixels in travel order for a turn in place
     short_pair: bool = False
     can_estimate_turn: bool = False
+    visible_side: int = 0  # -1 left strip visible, +1 right strip visible
 
 
 def _boundary_elbow(component):
@@ -448,7 +449,8 @@ def detect_tape(frame: np.ndarray, cfg: TapeSettings) -> TapeRoute:
     # without eroding away a line or displacing its inside edge.
     support = cv2.boxFilter((raw != 0).astype(np.uint8), -1, (3, 3), normalize=False,
                             borderType=cv2.BORDER_REPLICATE)
-    clean = _join_gaps(np.where(support >= 3, raw, 0).astype(np.uint8), cfg.gap_px)
+    observed_mask = np.where(support >= 3, raw, 0).astype(np.uint8)
+    clean = _join_gaps(observed_mask, cfg.gap_px)
     mask = np.zeros((height, width), np.uint8)
     _, labels, stats, _ = cv2.connectedComponentsWithStats(clean, connectivity=8)
     route = TapeRoute("no_reliable_tape", mask, np.zeros_like(mask))
@@ -484,6 +486,7 @@ def detect_tape(frame: np.ndarray, cfg: TapeSettings) -> TapeRoute:
                               max_tape, clipped_stem=not near_ids)
         if single is None:
             return route
+        route.visible_side = -1 if single[0][0] < width // 2 else 1
     anchors = (single,) if single else tuple(zip(seed[:2], seed[2]))
     recovered, faint_observed = _recover_far_tape(weak, labels, stats, anchors, cfg, height)
     if recovered.any():
@@ -503,6 +506,13 @@ def detect_tape(frame: np.ndarray, cfg: TapeSettings) -> TapeRoute:
     elbows = []
     for side, component in enumerate(components):
         split, elbow = _boundary_elbow(component)
+        observed_component = (observed_mask != 0) & component
+        if observed_component.any():
+            observed_split, observed_elbow = _boundary_elbow(observed_component)
+            if observed_split:
+                split, elbow = True, None
+            elif elbow is None:
+                elbow = observed_elbow
         if split:
             trimmed = _trim_clipped_boundary(component, side, seed[side][1])
             if trimmed is None:
