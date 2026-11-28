@@ -18,7 +18,9 @@ const int MOTOR_B_IN2 = 42;
 
 const int MOTOR_A_IN1_CHANNEL = 2;
 const int MOTOR_A_IN2_CHANNEL = 3;
-const int MOTOR_B_IN1_CHANNEL = 4;
+const int MOTOR_B_IN1_CHANNEL = 4; 
+const int MOTOR_B_IN2_CHANNEL = 5; 
+
 
 const int MOTOR_PWM_FREQUENCY = 20000;
 const int MOTOR_PWM_RESOLUTION = 8;

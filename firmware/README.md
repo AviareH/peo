@@ -68,8 +68,9 @@ previews read the board's current mode from `http://192.168.4.1:81/mode`
 on a separate HTTP worker. A status failure displays **UNKNOWN**. The raw
 MJPEG endpoint on port 80 includes an `X-Drive-Mode` part header with each
 JPEG. The overlay is drawn by the viewer, keeping camera input clean for CV.
-The ESP32 rotates the upside-down camera image by 180° for both clients. Use
-`--rotate 0` in CV and measure calibration pixels from the upright stream.
+The ESP32 disables its horizontal and vertical camera flips, presenting the
+opposite 180° orientation to both clients. Use `--rotate 0` in CV and measure
+calibration pixels from the resulting stream.
 Use one video consumer at a time.
 
 ## AS5600 wheel encoders
