@@ -51,13 +51,29 @@ Omit `--preview` for headless processing. Q or Esc ends preview, and Space pause
 5. When only one strip is visible, the preview records which side it is on. With valid calibration, the first such frame proposes a 0.10 m straight probe; if the same boundary is still missing on the next frame, it proposes a 15° in-place turn toward that missing side. Tracking both strips resets recovery. Invalid calibration or no visible strip remains STOP.
 6. Inspect the JSONL evidence. Extent is the fraction of ROI height covered by the traced centreline. Continuity is the fraction of sampled crossings with original blue pixels at both ends. Near support is the fraction of near-field rows showing both strips. Tracking requires at least 85% continuity and 15% near support. Their product with extent is a heuristic quality score. Single-line recovery carries state across frames; other detections remain frame-specific.
 
+### Live HSV tuner and synthetic benchmark
+
+`tape_tune.py` shows the camera, the detected corridor and the mask side by side with sliders for the HSV range, `--roi-top` and `--tape-near-y`. Click the tape to centre the hue range on it. It never sends motion. Q prints the matching flags.
+
+```powershell
+.\vision\.venv\Scripts\python.exe vision/tape_tune.py --stream http://192.168.4.1/stream
+```
+
+`tape_benchmark.py` renders the course's 90 cm corridor (48 mm tape, straights and square 90° corners) through the camera calibration, adds noise, shadows, glare, colour cast and JPEG, and reports how often the pair is tracked, how often a move is proposed, whether each move ends safely inside the lane and the centreline error in millimetres. Use it to compare a change before and after. It is synthetic and does not model lens distortion; confirm on real footage.
+
+```powershell
+.\vision\.venv\Scripts\python.exe vision/tape_benchmark.py --calibration-margin 1
+```
+
+Before thresholding, a median filter (`TapeSettings.denoise`, 7 px at 640 wide) removes JPEG/sensor speckle that otherwise roughens the strip edges into false forks. Faint far-tape recovery still uses unfiltered pixels.
+
 ### Calibrate the mounted camera
 
 Start with [`camera_calibration.json`](camera_calibration.json). It is prefilled for the ESP32's VGA stream at 640 × 480 with `--rotate 0` and the default `--max-width 960`. If you change those settings, copy the `[width, height]` pairs from `source_size` and `processed_size` in a tape run's frame record, and set `rotate` to match the run.
 
-1. Lock the camera mount. Put four marks on a level floor, around the patch where both tape edges should be tracked. For each list, fill the rows in this order: far left, far right, near right, near left as seen by the robot.
+1. Lock the camera mount. Put four marks on a level floor, around the patch where both tape edges should be tracked. **Put the marks on or just outside the two tape strips** (about ±0.47 m left/right on the 90 cm course) at a near and a far distance. Planning only uses cross-sections where *both* inside edges lie in this patch, so a patch narrower than the lane never produces a move. `--calibration-margin .5` trusts the fitted projection 50% beyond the measured patch as a stop-gap; check projected points against a tape measure first. For each list, fill the rows in this order: far left, far right, near right, near left as seen by the robot.
 2. In `valid_image_quad_px`, enter each mark's `[x, y]` pixel in the prepared camera frame. The top-left pixel is `[0, 0]`. At the default VGA resolution, the left panel of the saved `--debug` video frame shows the prepared image at its original pixel scale.
-3. In `ground_quad_left_forward_m`, enter the corresponding `[left_m, forward_m]` from the point on the floor under the robot's turn centre. Left is positive, right is negative, and forward is positive. Leave `camera_offset_left_forward_m` at `[0, 0]` when using this origin.
+3. In `ground_quad_left_forward_m`, enter the corresponding `[left_m, forward_m]` (left first; the loader rejects a file whose far rows are not further forward or whose left rows are not more positive, which catches swapped values) from the point on the floor under the robot's turn centre. Left is positive, right is negative, and forward is positive. Leave `camera_offset_left_forward_m` at `[0, 0]` when using this origin.
 4. Run tape mode with `--calibration vision/camera_calibration.json` in dry-run. The runner fits the projection from the four pairs. Check the projected position against a separately measured point before using it to drive.
 
 Existing version 1 files can also supply a fitted matrix in `image_to_ground_m`. **The following JSON is synthetic replay/test geometry only. Hardware requires its own measurements.**
@@ -81,7 +97,7 @@ Existing version 1 files can also supply a fitted matrix in `image_to_ground_m`.
 
 ### Read a movement proposal
 
-For each cross-section, both inside edges must lie in the measured patch. The planner projects the two edges into metres and averages their ground positions. Starting at the first supported midpoint, the planner walks up to `--lookahead-m .20` along the ground route. It stops at the first exit, visible endpoint or intersection with the `--max-step-m` radius. The default radius is 0.65 m in dry run and 0.30 m with actuation. The ESP32 accepts encoder drive commands up to 300 mm. When there is enough measured approach left for a separate step, the first target stays on that approach. A fresh frame can choose a turning target once the bend is closer. Targets must lie ahead of the turn centre. An unreachable first point, turn over `--max-turn-deg 40`, or drive under `--min-step-m .03` yields STOP.
+For each cross-section, both inside edges must lie in the measured patch. The planner projects the two edges into metres and averages their ground positions. Starting at the first supported midpoint, the planner walks up to `--lookahead-m .20` along the ground route. It stops at the first exit, visible endpoint or intersection with the `--max-step-m` radius. The default radius is 0.65 m in dry run and 0.30 m with actuation. The ESP32 accepts encoder drive commands up to 300 mm. When there is enough measured approach left for a separate step, the first target stays on that approach. A fresh frame can choose a turning target once the bend is closer. Targets must lie ahead of the turn centre. The camera cannot see the floor just in front of the robot, so the first measured midpoint is often further than one move. When it is beyond `--max-step-m` but within `--max-reach-m` (default 1.5 m), the planner keeps the aim direction toward the lookahead point and shortens the drive to `--max-step-m`; the next frame re-plans from closer in. Before planning, the ground centreline is smoothed with a `--smooth-window 5` moving average (separately on each side of a detected corner, and only for densely sampled traces) to remove pixel quantisation jitter. A first point beyond `--max-reach-m`, a turn over `--max-turn-deg 40`, or a drive under `--min-step-m .03` yields STOP.
 
 For target `[left, forward]`, the ordered actions are **TURN** by `atan2(left, forward)` radians (positive left), then **DRIVE** by `hypot(left, forward)` metres. The drive uses the straight line from the robot to the target. Inside `--steering-deadband-deg 2` the proposed turn is zero, accepting a small lateral error. Validate these starting distances and angles against the camera visibility and how far the robot actually moves. A straight drive that crosses either measured tape edge produces STOP. Obstacle and chassis clearance still require separate checks.
 
