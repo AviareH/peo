@@ -55,11 +55,11 @@ bool initializeCamera() {
     return false;
   }
 
-  // Disable both axis reversals to present the camera feed with the opposite 180° orientation.
+  // Reverse both sensor axes to rotate the camera image by 180°.
   sensor_t* sensor = esp_camera_sensor_get();
   if (sensor == nullptr ||
-      sensor->set_hmirror(sensor, false) != 0 ||
-      sensor->set_vflip(sensor, false) != 0) {
+      sensor->set_hmirror(sensor, true) != 0 ||
+      sensor->set_vflip(sensor, true) != 0) {
     Serial.println("Camera orientation setup failed");
     esp_camera_deinit();
     return false;
