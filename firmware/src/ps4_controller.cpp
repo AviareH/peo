@@ -18,6 +18,16 @@ static constexpr size_t COMMAND_BUFFER_SIZE = 64;
 static WiFiUDP commandSocket;
 
 static std::atomic<bool> autonomous{false};
+// Controller link quality since boot, read by the /link status page.
+static std::atomic<uint32_t> linkTimeouts{0};
+static std::atomic<uint32_t> linkGapsOver100Ms{0};
+static std::atomic<uint32_t> linkLongestGapMs{0};
+
+void readDriveLinkStats(uint32_t& timeouts, uint32_t& gapsOver100Ms, uint32_t& longestGapMs) {
+  timeouts = linkTimeouts.load();
+  gapsOver100Ms = linkGapsOver100Ms.load();
+  longestGapMs = linkLongestGapMs.load();
+}
 
 const char* driveModeName() {
   return autonomous.load() ? "AUTONOMOUS" : "MANUAL";
@@ -42,6 +52,9 @@ static void motorCommandReceiverTask(void* parameters) {
     const EncoderSample encoders = readWheelEncoders();
     const uint32_t now = millis();
     if (!stoppedForTimeout && now - lastCommandTime > COMMAND_TIMEOUT_MS) {
+      linkTimeouts.fetch_add(1);
+      Serial.printf("Controller link timeout: no packet for %lu ms (%s)\n",
+                    static_cast<unsigned long>(now - lastCommandTime), driveModeName());
       stopMotorControl();
       input.disconnect();
       vision.setSession(0);
@@ -82,6 +95,11 @@ static void motorCommandReceiverTask(void* parameters) {
               if (action == InputAction::Stop) vision.setSession(input.autonomous ? input.padSequence() : 0);
               applyMotorAction(action, pwm);
               autonomous.store(input.autonomous);
+              if (!stoppedForTimeout) {
+                const uint32_t gap = now - lastCommandTime;
+                if (gap > 100) linkGapsOver100Ms.fetch_add(1);
+                if (gap > linkLongestGapMs.load()) linkLongestGapMs.store(gap);
+              }
               lastCommandTime = now;
               stoppedForTimeout = false;
             }

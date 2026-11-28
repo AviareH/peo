@@ -126,6 +126,30 @@ side when it reaches its count target, turns before driving, and reports
 wheel progress, or a phase over three seconds causes `FAULT`. Switch back to
 manual before rearming after a fault.
 
+## Check autonomous moves with the encoders
+
+`host/move_test.py` sends one autonomous encoder move, exactly as tape mode
+does, and reads `http://192.168.4.1:81/encoders` before and after. It reports
+each wheel's travel when the board said DONE, after the robot stops coasting,
+the left/right difference and how long the move took. The robot must already be
+in AUTONOMOUS from the controller, so Share stays the stop button.
+
+```powershell
+.\vision\.venv\Scripts\python.exe firmware\host\ps4_drive.py
+.\vision\.venv\Scripts\python.exe firmware\host\move_test.py --drive 300
+.\vision\.venv\Scripts\python.exe firmware\host\move_test.py --turn -30
+```
+
+Run the controller sender in its own terminal and press Share before the move
+test. After a drive, type the tape-measured distance to get counts per metre
+for `encoder_config.h`; after a turn, type the measured angle to get the
+effective track width for turns. One move is limited to 300 mm and 40 degrees.
+
+`http://192.168.4.1:81/link` shows controller link quality since boot: how
+often packets were over 100 ms apart, the longest gap, and how many times the
+150 ms timeout stopped the robot. Each timeout is also printed on the serial
+monitor.
+
 ## CV movement protocol
 
 Run the PS4 sender and the [live tape runner](../vision/README.md#drive-from-live-tape)

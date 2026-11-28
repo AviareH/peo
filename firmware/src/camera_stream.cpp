@@ -167,6 +167,23 @@ static esp_err_t encoderHandler(httpd_req_t* request) {
   return httpd_resp_send(request, response, length);
 }
 
+static esp_err_t linkHandler(httpd_req_t* request) {
+  uint32_t timeouts, gaps, longest;
+  readDriveLinkStats(timeouts, gaps, longest);
+  char response[160];
+  const int length = snprintf(response, sizeof(response),
+      "{\"mode\":\"%s\",\"timeouts\":%lu,\"gaps_over_100ms\":%lu,\"longest_gap_ms\":%lu,"
+      "\"uptime_s\":%lu}\n",
+      driveModeName(), static_cast<unsigned long>(timeouts), static_cast<unsigned long>(gaps),
+      static_cast<unsigned long>(longest), static_cast<unsigned long>(millis() / 1000));
+  if (length < 0 || length >= static_cast<int>(sizeof(response))) {
+    return httpd_resp_send_500(request);
+  }
+  httpd_resp_set_type(request, "application/json");
+  httpd_resp_set_hdr(request, "Cache-Control", "no-store");
+  return httpd_resp_send(request, response, length);
+}
+
 static esp_err_t viewerHandler(httpd_req_t* request) {
   static const char page[] = R"HTML(<!doctype html>
 <html lang="en"><meta name="viewport" content="width=device-width,initial-scale=1">
@@ -246,10 +263,15 @@ bool startStreamingServer() {
   encoders.uri = "/encoders";
   encoders.method = HTTP_GET;
   encoders.handler = encoderHandler;
+  httpd_uri_t link = {};
+  link.uri = "/link";
+  link.method = HTTP_GET;
+  link.handler = linkHandler;
   if (httpd_start(&status, &config) != ESP_OK ||
       httpd_register_uri_handler(status, &viewer) != ESP_OK ||
       httpd_register_uri_handler(status, &mode) != ESP_OK ||
-      httpd_register_uri_handler(status, &encoders) != ESP_OK) {
+      httpd_register_uri_handler(status, &encoders) != ESP_OK ||
+      httpd_register_uri_handler(status, &link) != ESP_OK) {
     if (status) httpd_stop(status);
     httpd_stop(server);
     return false;
