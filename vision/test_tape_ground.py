@@ -6,6 +6,7 @@ from pathlib import Path
 import tempfile
 import unittest
 
+import cv2
 import numpy as np
 
 from tape import TapeSettings
@@ -22,6 +23,8 @@ CALIBRATION = {
     "camera_offset_left_forward_m": [0, 0],
 }
 LIMITS = StepLimits(max_step_m=.30)
+# Rendered views lack real camera detail, so they would read as a covered lens.
+SYNTH = GroundSettings(min_sharpness=0)
 
 
 def view(cal, **scene):
@@ -37,7 +40,7 @@ class GroundPlannerTests(unittest.TestCase):
         cls.cal = Calibration.load(path)
 
     def plan(self, planner=None, **scene):
-        planner = planner or GroundPlanner()
+        planner = planner or GroundPlanner(SYNTH)
         return planner, planner.update(view(self.cal, **scene), self.cal, TapeSettings(), LIMITS)
 
     def test_segments_are_measured_in_metres(self):
@@ -74,7 +77,7 @@ class GroundPlannerTests(unittest.TestCase):
     def test_corner_ahead_sets_direction_and_pivot(self):
         for direction in (1, -1):
             with self.subTest(direction=direction):
-                planner = GroundPlanner()
+                planner = GroundPlanner(SYNTH)
                 for _ in range(3):
                     _, route = self.plan(planner, offset=0, heading=0, corner_at=.6, corner_dir=direction)
                 self.assertEqual(route.reason, "corner_approach")
@@ -83,7 +86,7 @@ class GroundPlannerTests(unittest.TestCase):
                 self.assertLessEqual(route.actions[-1].distance_m, .30)
 
     def test_right_corner_turns_in_place_until_the_new_lane_is_ahead(self):
-        planner = GroundPlanner()
+        planner = GroundPlanner(SYNTH)
         for distance in (.6, .45, .3, .15):
             _, route = self.plan(planner, offset=0, heading=0, corner_at=distance, corner_dir=-1)
             self.assertEqual(route.turn_dir, -1)
@@ -103,7 +106,7 @@ class GroundPlannerTests(unittest.TestCase):
         self.assertFalse(planner.turning)
 
     def test_no_tape_or_no_calibration_stops(self):
-        planner = GroundPlanner()
+        planner = GroundPlanner(SYNTH)
         blank = np.full((480, 640, 3), 128, np.uint8)
         route = planner.update(blank, self.cal, TapeSettings(), LIMITS)
         self.assertEqual((route.reason, route.actions), ("no_reliable_tape", ()))
@@ -111,6 +114,26 @@ class GroundPlannerTests(unittest.TestCase):
         self.assertFalse(route.actions)
         base = Proposal("r:1", 1, 0., 10., "incompatible")
         self.assertEqual(to_proposal(base, route, None).reason, "calibration_incompatible")
+
+    def test_covered_lens_stops_without_moving_or_forgetting_the_corner(self):
+        planner = GroundPlanner(SYNTH)
+        for _ in range(3):
+            route = planner.update(view(self.cal, offset=0, heading=0, corner_at=.6, corner_dir=-1),
+                                   self.cal, TapeSettings(), LIMITS)
+        self.assertEqual(planner.corner_dir, -1)
+        planner.cfg = GroundSettings()  # real sharpness threshold
+        rng = np.random.default_rng(1)
+        finger = cv2.GaussianBlur(rng.integers(90, 160, (480, 640, 3), dtype=np.uint8), (0, 0), 25)
+        route = planner.update(finger, self.cal, TapeSettings(), LIMITS)
+        self.assertEqual((route.reason, route.actions), ("camera_blocked", ()))
+        self.assertEqual(planner.corner_dir, -1)
+
+    def test_a_few_specks_are_not_enough_to_steer(self):
+        planner = GroundPlanner(SYNTH)
+        frame = np.full((480, 640, 3), 128, np.uint8)
+        cv2.line(frame, (300, 300), (318, 300), (200, 120, 40), 3)
+        route = planner.update(frame, self.cal, TapeSettings(), LIMITS)
+        self.assertFalse(route.actions)
 
     def test_proposal_carries_actions_and_target(self):
         planner, route = self.plan(offset=0, heading=0)

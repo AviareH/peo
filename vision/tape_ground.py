@@ -46,13 +46,18 @@ class GroundSettings:
     # The crossing line drops into the camera's blind zone just before the
     # pivot. If it was last seen with the pivot this close, start the turn.
     blind_pivot_m: float = .30
+    # A covered or badly blurred lens: Laplacian variance of a 160x120 grey
+    # copy. Recorded runs: 236+ when clear, under ~105 with a finger over it.
+    min_sharpness: float = 150.
+    min_evidence_m: float = .30    # total tape length needed to choose a heading
 
     def __post_init__(self):
         if not (0 < self.tape_width_m < self.lane_width_m and 0 < self.resolution_m <= .05
                 and self.max_forward_m > .3 and self.max_lateral_m > self.lane_width_m / 2
                 and 0 < self.min_segment_m < 1 and self.aim_m > 0 and self.commit_m >= 0
                 and 0 < self.drive_heading_rad < math.pi / 2 and self.corner_memory_frames >= 0
-                and 0 <= self.blind_pivot_m < 1):
+                and 0 <= self.blind_pivot_m < 1 and self.min_sharpness >= 0
+                and self.min_evidence_m >= 0):
             raise ValueError("Invalid ground planner settings")
 
 
@@ -219,6 +224,12 @@ def extract_segments(bev, projector: Projector, cfg: GroundSettings):
     return tuple(segments)
 
 
+def sharpness(frame):
+    """Detail in the picture; very low when the lens is covered or smeared."""
+    grey = cv2.cvtColor(cv2.resize(frame, (160, 120), interpolation=cv2.INTER_AREA), cv2.COLOR_BGR2GRAY)
+    return float(cv2.Laplacian(grey, cv2.CV_64F).var())
+
+
 def course_axis(segments):
     """Dominant direction of a square-cornered layout, modulo 90 degrees, in (-pi/4, pi/4]."""
     if not segments:
@@ -249,6 +260,9 @@ class GroundPlanner:
 
     def update(self, frame, cal: Calibration | None, tape: TapeSettings, limits: StepLimits) -> GroundRoute:
         mask = tape_mask(frame, tape)
+        if sharpness(frame) < self.cfg.min_sharpness:
+            # Keep corner memory so a brief cover does not lose the plan, but never move blind.
+            return GroundRoute("camera_blocked", mask, mode="lost", reason="camera_blocked")
         if cal is None:
             self.reset()
             return GroundRoute("calibration_required", mask, mode="lost", reason="calibration_required")
@@ -277,6 +291,8 @@ class GroundPlanner:
         cfg = self.cfg
         half = cfg.lane_width_m / 2
         segments = route.segments
+        if sum(s.length for s in segments) < cfg.min_evidence_m:
+            return self._no_lines(route, limits)
         heading = self._choose_heading(segments)
         if heading is None:
             return self._no_lines(route, limits)
@@ -306,7 +322,11 @@ class GroundPlanner:
         right_in = right[0] + tw if right else None
         if left_in is not None and right_in is not None and abs(left_in - right_in - cfg.lane_width_m) < .25:
             centre = (left_in + right_in) / 2
-        elif left_in is not None and (right_in is None or left_in < -right_in):
+        elif left_in is not None and (right_in is None or left[3] > right[3] + .05 or
+                                      (abs(left[3] - right[3]) <= .05 and left_in < -right_in)):
+            # Two lines that do not make a 90 cm lane: trust the one with more
+            # measured tape. Short pieces at the frame edge are the most bent by
+            # the lens, which the four-point calibration does not correct.
             centre = left_in - half
         elif right_in is not None:
             centre = right_in + half
