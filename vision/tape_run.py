@@ -48,7 +48,7 @@ def run_tape(args, source, sink=None):
         try:
             if args.calibration:
                 try:
-                    cal = Calibration.load(args.calibration)
+                    cal = Calibration.load(args.calibration).expanded(args.calibration_margin)
                     calibration = "loaded"
                 except ValueError as exc:
                     calibration, detail = "invalid", str(exc)
@@ -64,6 +64,7 @@ def run_tape(args, source, sink=None):
                          motion_authorized=armed, tape_settings=asdict(args.tape_settings),
                          step_limits=asdict(args.step_limits), max_frame_age_ms=args.max_frame_age_ms,
                          calibration_file=str(args.calibration) if args.calibration else None,
+                         calibration_margin=args.calibration_margin,
                          expected_geometry=dict(source_size=cal.source_size, processed_size=cal.processed_size,
                                                 rotate=cal.rotate) if cal else None,
                          calibration_error=detail, rotate=args.rotate, max_width=args.max_width,
