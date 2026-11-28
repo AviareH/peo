@@ -1,20 +1,53 @@
 {
-  "description": "Measure from the robot turn centre. The rows are far left, far right, near right, then near left in both lists.",
+  "description": "Measured with vision/calibrate.py on 2026-11-28 16:26. Rows: far left, far right, near right, near left. Floor values are [left_m, forward_m] from the robot turn centre. Forward values include +0.0175 m because they were measured to the tape edge, not the cross centre.",
   "version": 1,
-  "source_size": [640, 480],
-  "processed_size": [640, 480],
+  "source_size": [
+    640,
+    480
+  ],
+  "processed_size": [
+    640,
+    480
+  ],
   "rotate": 0,
   "valid_image_quad_px": [
-    [210, 307],
-    [416, 312],
-    [509, 392],
-    [60, 385]
+    [
+      195,
+      218
+    ],
+    [
+      458,
+      221
+    ],
+    [
+      580,
+      274
+    ],
+    [
+      84,
+      263
+    ]
   ],
   "ground_quad_left_forward_m": [
-    [0.33, 1.06],
-    [-0.35, 1.09],
-    [-0.31, 0.60],
-    [0.36, 0.58]
+    [
+      0.46,
+      1.1275
+    ],
+    [
+      -0.48,
+      1.0825
+    ],
+    [
+      -0.465,
+      0.6275
+    ],
+    [
+      0.46,
+      0.6525
+    ]
   ],
-  "camera_offset_left_forward_m": [0, 0]
+  "camera_offset_left_forward_m": [
+    0,
+    0
+  ]
 }
