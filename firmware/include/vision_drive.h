@@ -136,8 +136,11 @@ class VisionDrive {
   enum class Phase { Idle, Turning, BetweenPhases, Driving, Done, Stopped, Fault };
   static constexpr uint32_t visionTimeoutMs = 250;
   static constexpr uint32_t turnPauseMs = 60;
-  static constexpr int turnPwm = 80;
-  static constexpr int drivePwm = 80;
+  // Motor power for autonomous moves (of 255). 80 did not move the robot on the floor
+  // (2026-11-29); manual driving needs most of the stick. Turning in place skids, so it
+  // gets more.
+  static constexpr int turnPwm = 200;
+  static constexpr int drivePwm = 180;
 
   struct WheelProgress {
     int64_t origin = 0, target = 0, best = 0;

@@ -1,4 +1,4 @@
-#include "../include/drive_input.h"
+﻿#include "../include/drive_input.h"
 #include "../include/vision_drive.h"
 #include <cassert>
 
@@ -18,7 +18,7 @@ static void testVisionDrive() {
   assert(vision.receive(request, 1, pwm) == Action::Ignore);
   vision.setSession(100);
   assert(vision.receive(request, 10, pwm) == Action::Drive);
-  assert(pwm.leftSpeed == -80 && pwm.rightSpeed == 80);
+  assert(pwm.leftSpeed == -200 && pwm.rightSpeed == 200);
   assert(vision.receive({3, 100, 3, -200, 300}, 20, pwm) == Action::Ignore);
   assert(vision.move() == 2);
   assert(vision.update(209, pwm) == Action::Ignore);
@@ -27,7 +27,7 @@ static void testVisionDrive() {
   assert(vision.update(210, pwm) == Action::Stop);
   assert(vision.update(269, pwm) == Action::Ignore);
   assert(vision.update(270, pwm) == Action::Drive);
-  assert(pwm.leftSpeed == 80 && pwm.rightSpeed == 80);
+  assert(pwm.leftSpeed == 180 && pwm.rightSpeed == 180);
   request.sequence = 5;
   assert(vision.receive(request, 450, pwm) == Action::Ignore);
   assert(vision.update(570, pwm) == Action::Stop);
@@ -35,7 +35,7 @@ static void testVisionDrive() {
   request.sequence = 6;
   assert(vision.receive(request, 571, pwm) == Action::Ignore);
   assert(vision.receive({7, 100, 7, -300, 100}, 580, pwm) == Action::Drive);
-  assert(pwm.leftSpeed == 80 && pwm.rightSpeed == -80);
+  assert(pwm.leftSpeed == 200 && pwm.rightSpeed == -200);
   assert(vision.receive({7, 100, 7, -300, 100}, 800, pwm) == Action::Ignore);
   assert(vision.update(830, pwm) == Action::Stop);  // A replay cannot renew the lease.
   assert(std::strcmp(vision.state(), "STOPPED") == 0);
@@ -60,12 +60,12 @@ static void testEncoderDrive() {
   assert(VisionRequest::parse("ENC,1,100,1,200,100", move));
   vision.setSession(100);
   assert(vision.receive(move, 10, pwm, {0, 0, 10, 0, true}) == Action::Drive);
-  assert(pwm.leftSpeed == -80 && pwm.rightSpeed == 80 && pwm.cutZero);
+  assert(pwm.leftSpeed == -200 && pwm.rightSpeed == 200 && pwm.cutZero);
   assert(vision.update(20, pwm, {-200, 300, 20, 0, true}) == Action::Drive);
-  assert(pwm.leftSpeed == 0 && pwm.rightSpeed == 80 && pwm.cutZero);
+  assert(pwm.leftSpeed == 0 && pwm.rightSpeed == 200 && pwm.cutZero);
   assert(vision.update(30, pwm, {-200, 400, 30, 0, true}) == Action::Stop);
   assert(vision.update(90, pwm, {-210, 410, 90, 0, true}) == Action::Drive);
-  assert(pwm.leftSpeed == 80 && pwm.rightSpeed == 80);
+  assert(pwm.leftSpeed == 180 && pwm.rightSpeed == 180);
   assert(vision.update(100, pwm, {790, 2410, 100, 0, true}) == Action::Stop);
   assert(std::strcmp(vision.state(), "DONE") == 0);
   assert(vision.receive({2, 100, 2, 0, 100, true}, 110, pwm, {790, 2410, 110, 0, true}) == Action::Drive);
@@ -95,14 +95,14 @@ static void testTurnOnly() {
   assert(VisionRequest::parse("ENC,1,100,1,200,0", turn));
   vision.setSession(100);
   assert(vision.receive(turn, 10, pwm, {0, 0, 10, 0, true}) == Action::Drive);
-  assert(pwm.leftSpeed == -80 && pwm.rightSpeed == 80);
+  assert(pwm.leftSpeed == -200 && pwm.rightSpeed == 200);
   assert(vision.update(20, pwm, {-200, 400, 20, 0, true}) == Action::Stop);
   assert(std::strcmp(vision.state(), "DONE") == 0);
   assert(vision.update(100, pwm, {-200, 400, 100, 0, true}) == Action::Ignore);
 
   assert(VisionRequest::parse("CV,2,100,2,-60,0", turn));
   assert(vision.receive(turn, 110, pwm) == Action::Drive);
-  assert(pwm.leftSpeed == 80 && pwm.rightSpeed == -80);
+  assert(pwm.leftSpeed == 200 && pwm.rightSpeed == -200);
   assert(vision.update(170, pwm) == Action::Stop);
   assert(std::strcmp(vision.state(), "DONE") == 0);
   assert(vision.update(230, pwm) == Action::Ignore);
