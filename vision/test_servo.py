@@ -363,7 +363,7 @@ class ServoCliTests(unittest.TestCase):
 
     def test_servo_needs_ground_planner_and_excludes_other_actuation(self):
         for extra in (["--servo"], ["--servo", "--tape-planner", "ground", "--actuate-encoders"],
-                      ["--servo", "--tape-planner", "ground", "--servo-min-pwm", "200"]):
+                      ["--servo", "--tape-planner", "ground", "--servo-min-pwm", "250"]):
             with self.subTest(extra=extra), patch.object(sys, "argv", self.common + extra), \
                     patch("sys.stderr"), self.assertRaises(SystemExit):
                 parse_args()

@@ -45,11 +45,11 @@ def _sign(x):
 
 @dataclass(frozen=True)
 class ServoSettings:
-    cruise_pwm: int = 170            # straight lane, about 0.21 m/s (PWM 180 measured 0.22 m/s)
-    min_drive_pwm: int = 130         # slowest side PWM that still rolls forward (unmeasured; 80 does not)
+    cruise_pwm: int = 210            # straight lane; raised from 170: the motors have a lot of friction
+    min_drive_pwm: int = 170         # slowest side PWM that still rolls forward (raised from 130 for friction)
     max_pwm: int = 255
     turn_pwm: int = 255              # in place needs near full power (200 gave only ~7 deg/s)
-    min_turn_pwm: int = 200          # turns in place start here (skips the ramp through no motion)
+    min_turn_pwm: int = 240          # turns in place start here (skips the ramp through no motion)
     mps_per_pwm: float = .22 / 180   # forward speed model, linear through zero
     # Turning in place at turn_pwm, measured on the course on 2026-11-29 (the bench gave
     # 42 deg/s; left and right differ on the robot).

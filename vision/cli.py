@@ -1,4 +1,4 @@
-"""Command-line options and validation for video replay and live capture."""
+﻿"""Command-line options and validation for video replay and live capture."""
 
 import argparse
 import math
@@ -61,9 +61,9 @@ def parse_args() -> argparse.Namespace:
                            help="Enable continuous ESP32 steering: side PWMs from every frame "
                                 "(needs --tape-planner ground, --stream and --calibration)")
     servo = parser.add_argument_group("continuous steering (--servo); see README for tuning")
-    servo.add_argument("--servo-cruise-pwm", type=int, default=170, help="Straight-lane PWM (default: 170)")
-    servo.add_argument("--servo-min-pwm", type=int, default=130,
-                       help="Slowest PWM that still moves a side forward (default: 130, unmeasured)")
+    servo.add_argument("--servo-cruise-pwm", type=int, default=210, help="Straight-lane PWM (default: 210)")
+    servo.add_argument("--servo-min-pwm", type=int, default=170,
+                       help="Slowest PWM that still moves a side forward (default: 170)")
     servo.add_argument("--servo-turn-pwm", type=int, default=255, help="Turn-in-place PWM (default: 255)")
     servo.add_argument("--servo-left-turn-dps", type=float, default=33.,
                        help="Turn-in-place rate to the left at --servo-turn-pwm, deg/s; corners are "
