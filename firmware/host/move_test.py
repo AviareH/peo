@@ -1,7 +1,7 @@
 """Send one autonomous encoder move to the ESP32 and confirm it with the encoders.
 
 Uses exactly the command autonomous mode uses (ENC over UDP 4210) and reads the
-wheel counts from the robot's status server (http://<host>:81/encoders) before
+wheel counts from the motor board (http://<host>:81/encoders) before
 and after, so you can see whether "drive 300 mm" really drove 300 mm.
 
 Before running:
@@ -180,7 +180,7 @@ def main():
     action.add_argument("--drive", type=int, metavar="MM", help=f"Drive forward 1..{MAX_DRIVE_MM} mm")
     action.add_argument("--turn", type=float, metavar="DEG",
                         help=f"Turn in place, + left / - right, up to {math.degrees(MAX_TURN_MRAD / 1000):.0f} deg")
-    parser.add_argument("--host", default="192.168.4.1")
+    parser.add_argument("--host", default="192.168.4.2", help="Motor board IP (default 192.168.4.2)")
     parser.add_argument("--wheel-mm", type=float, default=FIRMWARE_WHEEL_DIAMETER_MM,
                         help="Encoder wheel diameter the firmware was built with (default 82)")
     parser.add_argument("--track-mm", type=float, default=FIRMWARE_TRACK_WIDTH_MM,

@@ -11,10 +11,11 @@ static QueueHandle_t commandQueue = nullptr;
 static TaskHandle_t motorTask = nullptr;
 
 // Each motor side uses one DRV8871; the paired motors run together.
-const int MOTOR_A_IN1 = 21;
-const int MOTOR_A_IN2 = 47;
-const int MOTOR_B_IN1 = 41;
-const int MOTOR_B_IN2 = 42;
+// Motor board (classic ESP32). Put a 2.2 kOhm resistor in series with each IN.
+const int MOTOR_A_IN1 = 25;  // left driver
+const int MOTOR_A_IN2 = 26;
+const int MOTOR_B_IN1 = 32;  // right driver
+const int MOTOR_B_IN2 = 33;
 
 const int MOTOR_A_IN1_CHANNEL = 2;
 const int MOTOR_A_IN2_CHANNEL = 3;

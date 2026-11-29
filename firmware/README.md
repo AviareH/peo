@@ -1,16 +1,48 @@
-# Firmware motor and controller setup
+# Firmware: camera board and motor board
 
-The PS4 controller connects by USB to the computer, not to the ESP32. Run
-`host/ps4_drive.py` on the computer to read the left and right stick Y axes and
-send their signed PWM requests over UDP. The ESP32 receives commands on UDP
-port 4210. Pushing a stick forward drives that side forward; pulling it back
-reverses that side.
+The robot uses two ESP32s with **no wires between them**:
 
-The UDP receiver and motor PWM task are pinned to core 1; camera streaming is
-pinned to core 0. Motor PWM uses 8-bit resolution and ramps by 3 counts every
-10 ms (about 0.85 seconds from stopped to full speed). A center dead zone
-reduces stick drift, and a 150 ms command timeout requests a stop if the
-computer or Wi-Fi link stops sending commands.
+| Board | Build | Address | Does |
+|---|---|---|---|
+| ESP32-S3 camera board | `camera` | `192.168.4.1` | Hosts the `PEO-Camera` Wi-Fi network (password `peocamera123`), streams video on port 80 and the viewer on port 81. Powered from its own USB power bank. |
+| Classic ESP32 (Elegoo) | `motor` | `192.168.4.2` | Joins `PEO-Camera`, drives both DRV8871s, reads the AS5600 encoders, takes controller and autonomous commands on UDP 4210, and serves `/mode`, `/encoders` and `/link` on port 81. Powered from the robot battery through the BEC. |
+
+Keeping the camera board electrically separate means a motor-side fault cannot
+reach it. The laptop talks to both over Wi-Fi: video from `192.168.4.1`,
+commands and status to `192.168.4.2`.
+
+Flash each board with its own build (from the repository root; use the COM
+port Windows assigns):
+
+```powershell
+& "$env:USERPROFILE\.platformio\penv\Scripts\pio.exe" run -d firmware -e camera -t upload --upload-port COM9
+& "$env:USERPROFILE\.platformio\penv\Scripts\pio.exe" run -d firmware -e motor -t upload --upload-port COM6
+```
+
+`motor_standalone` is the motor build hosting its own `PEO-Drive` network at
+`192.168.4.2`, for bench tests without the camera board.
+
+The PS4 controller connects by USB to the computer. `host/ps4_drive.py` reads
+the left and right stick Y axes and sends signed PWM requests to the motor
+board on UDP 4210. Pushing a stick forward drives that side forward; pulling it
+back reverses that side. Motor PWM uses 8-bit resolution at 20 kHz and ramps
+by 3 counts every 10 ms (about 0.85 seconds from stopped to full speed). A
+centre dead zone reduces stick drift, and a 150 ms command timeout stops the
+motors if the computer or Wi-Fi link stops sending commands.
+
+### Motor board pins (classic ESP32)
+
+| Connection | GPIO |
+|---|---|
+| Left DRV8871 IN1 / IN2 (each through 2.2 kΩ) | 25 / 26 |
+| Right DRV8871 IN1 / IN2 (each through 2.2 kΩ) | 32 / 33 |
+| Left AS5600 SDA / SCL (hardware I²C) | 21 / 22 |
+| Right AS5600 SDA / SCL (software I²C, needs pull-ups) | 18 / 19 |
+| AS5600 VCC / DIR | 3V3 / GND |
+| Driver header GND, AS5600 GND | GND |
+
+Leave each driver's header `VM` pin unconnected. Avoid GPIO 0, 2, 12 and 15
+(boot straps), 1 and 3 (USB serial), 6–11 (flash) and 34–39 (input only).
 
 ## Setup
 
@@ -21,11 +53,12 @@ computer or Wi-Fi link stops sending commands.
    supply and tie both driver grounds, the supply ground and the ESP32 ground
    together. Use a supply within the motors' and breakouts' ratings. The
    DRV8871 chip's recommended `VM` range is 6.5–45 V. [DRV8871 datasheet](https://www.ti.com/lit/ds/symlink/drv8871.pdf)
-3. Flash the firmware and connect the computer to the ESP32's `PEO-Camera`
-   Wi-Fi access point. The camera stream is available at
-   `http://192.168.4.1/stream`.
+3. Flash both boards, power the camera board first, then the motor board, and
+   connect the computer to `PEO-Camera`. The camera stream is at
+   `http://192.168.4.1/stream`; the motor board's status is at
+   `http://192.168.4.2:81/`.
 4. Install the sender dependency with `python -m pip install pygame`, then run
-   `python host/ps4_drive.py`. The default destination is `192.168.4.1:4210`.
+   `python host/ps4_drive.py`. The default destination is `192.168.4.2:4210`.
    Use `--host` and `--port` to override it.
 
 The sender uses SDL's mapped left and right stick Y inputs when available.
@@ -63,11 +96,10 @@ manual. Reconnect in manual with both sticks centred. If the sender still
 requests autonomous after a link loss, press Share to request manual first.
 
 Open `http://192.168.4.1:81/` for the labelled browser stream. Navigating
-to `/stream` in a browser also opens this viewer. The viewer and laptop CV
-previews read the board's current mode from `http://192.168.4.1:81/mode`
-on a separate HTTP worker. A status failure displays **UNKNOWN**. The raw
-MJPEG endpoint on port 80 includes an `X-Drive-Mode` part header with each
-JPEG. The overlay is drawn by the viewer, keeping camera input clean for CV.
+to `/stream` in a browser also opens this viewer. The viewer reads the current
+mode from the motor board at `http://192.168.4.2:81/mode`. A status failure
+displays **UNKNOWN**. The overlay is drawn by the viewer, keeping camera input
+clean for CV.
 The ESP32 flips both camera axes to rotate the image by 180° for both clients.
 Use `--rotate 0` in CV and measure calibration pixels from the resulting
 stream.
@@ -77,19 +109,17 @@ Use one video consumer at a time.
 
 Set the four GPIOs in [`include/encoder_config.h`](include/encoder_config.h).
 Use one SDA/SCL pair per AS5600 because both respond to `0x36`. The left
-encoder uses hardware I²C0 and the right encoder uses software I²C. This
-firmware build uses hardware I²C1 for the camera. Keep the two encoder buses
+encoder uses hardware I²C0 and the right encoder uses software I²C on the
+motor board. Keep the two encoder buses
 separate, share ground, and use 3.3 V I²C levels and pull-ups on each pair.
 Leaving all four GPIOs at `-1` disables sampling. [AS5600 datasheet](https://www.flywing-tech.com/blog/wp-content/uploads/2026/03/AS5600_DS000365_5-00.pdf)
 
-The configuration uses the following pins from the supplied ESP32-S3 camera
-board pinout. It assumes the board's SD and external JTAG connections are
-unused. [ESP32-S3 GPIO reference](https://docs.espressif.com/projects/esp-idf/en/v4.4.8/esp32s3/api-reference/peripherals/gpio.html)
+The motor board (classic ESP32) uses these pins.
 
 | AS5600 connection | Left encoder | Right encoder |
 | --- | --- | --- |
-| SDA | GPIO1 | GPIO38 |
-| SCL | GPIO14 | GPIO39 |
+| SDA | GPIO21 | GPIO18 |
+| SCL | GPIO22 | GPIO19 |
 | Power for a 3.3 V-compatible breakout | 3V3 | 3V3 |
 | Ground | GND | GND |
 
@@ -98,7 +128,7 @@ SCL lines. Tie any exposed, unstrapped DIR pin to GND.
 
 1. `printCounts` is enabled for setup. Flash and open the serial monitor at
    115200 baud. Over Wi-Fi, join `PEO-Camera` and open
-   `http://192.168.4.1:81/encoders` for the same counts and per-side status.
+   `http://192.168.4.2:81/encoders` for the same counts and per-side status.
    With motor power off, rotate each wheel forward by hand and refresh the
    page. Its count should increase. Flip its `leftDirection` or
    `rightDirection` sign if it decreases.
@@ -129,7 +159,7 @@ manual before rearming after a fault.
 ## Check autonomous moves with the encoders
 
 `host/move_test.py` sends one autonomous encoder move, exactly as tape mode
-does, and reads `http://192.168.4.1:81/encoders` before and after. It reports
+does, and reads `http://192.168.4.2:81/encoders` before and after. It reports
 each wheel's travel when the board said DONE, after the robot stops coasting,
 the left/right difference and how long the move took. The robot must already be
 in AUTONOMOUS from the controller, so Share stays the stop button.
@@ -145,7 +175,7 @@ test. After a drive, type the tape-measured distance to get counts per metre
 for `encoder_config.h`; after a turn, type the measured angle to get the
 effective track width for turns. One move is limited to 300 mm and 40 degrees.
 
-`http://192.168.4.1:81/link` shows controller link quality since boot: how
+`http://192.168.4.2:81/link` shows controller link quality since boot: how
 often packets were over 100 ms apart, the longest gap, and how many times the
 150 ms timeout stopped the robot. Each timeout is also printed on the serial
 monitor.
@@ -188,8 +218,8 @@ going high wakes the driver. The assignments are defined in `src/motors.cpp`.
 
 | Driver | IN1 | IN2 |
 | --- | --- | --- |
-| Left DRV8871 | GPIO21 | GPIO47 |
-| Right DRV8871 | GPIO41 | GPIO42 |
+| Left DRV8871 | GPIO25 | GPIO26 |
+| Right DRV8871 | GPIO32 | GPIO33 |
 
 Confirm the wiring against your breakout labels before powering the motors.
 Test with the wheels raised and the propulsion power cutoff within reach.

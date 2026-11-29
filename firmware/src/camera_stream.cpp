@@ -2,8 +2,6 @@
 #include <WiFi.h>
 #include "esp_camera.h"
 #include "esp_http_server.h"
-#include "as5600.h"
-#include "ps4_controller.h"
 
 
 const char* wifiName = "PEO-Camera";
@@ -70,7 +68,7 @@ bool initializeCamera() {
   return true;
 }
 
-// False when no camera answered at startup; Wi-Fi and driving still run.
+// False when no camera answered at startup; the Wi-Fi network still runs.
 static bool cameraReady = false;
 
 // Runs when a client opens /stream
@@ -119,9 +117,7 @@ esp_err_t streamHandler(httpd_req_t* request) {
         sizeof(header),
         "--frame\r\n"
         "Content-Type: image/jpeg\r\n"
-        "X-Drive-Mode: %s\r\n"
         "Content-Length: %u\r\n\r\n",
-        driveModeName(),
         static_cast<unsigned int>(frame->len)
     );
 
@@ -151,47 +147,6 @@ esp_err_t streamHandler(httpd_req_t* request) {
   }
 }
 
-static esp_err_t modeHandler(httpd_req_t* request) {
-  httpd_resp_set_type(request, "text/plain");
-  httpd_resp_set_hdr(request, "Cache-Control", "no-store");
-  return httpd_resp_sendstr(request, driveModeName());
-}
-
-static esp_err_t encoderHandler(httpd_req_t* request) {
-  const auto diagnostics = readEncoderDiagnostics();
-  const auto& sample = diagnostics.sample;
-  char response[256];
-  const int length = snprintf(response, sizeof(response),
-      "{\"left\":{\"status\":\"%s\",\"count\":%lld},"
-      "\"right\":{\"status\":\"%s\",\"count\":%lld},\"sample_age_ms\":%lu}\n",
-      encoderStateName(diagnostics.left), sample.left,
-      encoderStateName(diagnostics.right), sample.right,
-      static_cast<unsigned long>(millis() - sample.sampledAt));
-  if (length < 0 || length >= static_cast<int>(sizeof(response))) {
-    return httpd_resp_send_500(request);
-  }
-  httpd_resp_set_type(request, "application/json");
-  httpd_resp_set_hdr(request, "Cache-Control", "no-store");
-  return httpd_resp_send(request, response, length);
-}
-
-static esp_err_t linkHandler(httpd_req_t* request) {
-  uint32_t timeouts, gaps, longest;
-  readDriveLinkStats(timeouts, gaps, longest);
-  char response[160];
-  const int length = snprintf(response, sizeof(response),
-      "{\"mode\":\"%s\",\"timeouts\":%lu,\"gaps_over_100ms\":%lu,\"longest_gap_ms\":%lu,"
-      "\"uptime_s\":%lu}\n",
-      driveModeName(), static_cast<unsigned long>(timeouts), static_cast<unsigned long>(gaps),
-      static_cast<unsigned long>(longest), static_cast<unsigned long>(millis() / 1000));
-  if (length < 0 || length >= static_cast<int>(sizeof(response))) {
-    return httpd_resp_send_500(request);
-  }
-  httpd_resp_set_type(request, "application/json");
-  httpd_resp_set_hdr(request, "Cache-Control", "no-store");
-  return httpd_resp_send(request, response, length);
-}
-
 static esp_err_t viewerHandler(httpd_req_t* request) {
   static const char page[] = R"HTML(<!doctype html>
 <html lang="en"><meta name="viewport" content="width=device-width,initial-scale=1">
@@ -207,7 +162,7 @@ async function updateMode() {
   const timer = setTimeout(() => controller.abort(), 600);
   let mode = 'UNKNOWN';
   try {
-    const result = await fetch('/mode', {cache:'no-store', signal:controller.signal});
+    const result = await fetch('http://192.168.4.2:81/mode', {cache:'no-store', signal:controller.signal});
     const value = await result.text();
     if (result.ok && ['MANUAL','AUTONOMOUS'].includes(value)) mode = value;
   } catch (_) {} finally {
@@ -223,7 +178,7 @@ updateMode();
 }
 
 bool startStreamingServer() {
-  // Pin the HTTP server to core 0, separate from motor control on core 1.
+  // Pin the HTTP server to core 0.
   httpd_config_t config = HTTPD_DEFAULT_CONFIG();
   config.server_port = 80;
   config.core_id = 0;
@@ -263,23 +218,8 @@ bool startStreamingServer() {
   viewer.uri = "/";
   viewer.method = HTTP_GET;
   viewer.handler = viewerHandler;
-  httpd_uri_t mode = {};
-  mode.uri = "/mode";
-  mode.method = HTTP_GET;
-  mode.handler = modeHandler;
-  httpd_uri_t encoders = {};
-  encoders.uri = "/encoders";
-  encoders.method = HTTP_GET;
-  encoders.handler = encoderHandler;
-  httpd_uri_t link = {};
-  link.uri = "/link";
-  link.method = HTTP_GET;
-  link.handler = linkHandler;
   if (httpd_start(&status, &config) != ESP_OK ||
-      httpd_register_uri_handler(status, &viewer) != ESP_OK ||
-      httpd_register_uri_handler(status, &mode) != ESP_OK ||
-      httpd_register_uri_handler(status, &encoders) != ESP_OK ||
-      httpd_register_uri_handler(status, &link) != ESP_OK) {
+      httpd_register_uri_handler(status, &viewer) != ESP_OK) {
     if (status) httpd_stop(status);
     httpd_stop(server);
     return false;
@@ -296,9 +236,11 @@ bool startCameraStreaming() {
     Serial.println("Camera or PSRAM initialization failed; continuing without video");
   }
 
-  // The computer joins this access point for both video and motor commands.
+  // The laptop and the motor board (192.168.4.2) both join this network.
+  // Modem sleep would add latency to the motor board's commands passing through.
   WiFi.mode(WIFI_AP);
 
+  WiFi.setSleep(false);
   if (!WiFi.softAP("PEO-Camera", "peocamera123")) {
     Serial.println("Wi-Fi startup failed");
     return false;
@@ -313,9 +255,8 @@ bool startCameraStreaming() {
     Serial.print(WiFi.softAPIP());
     Serial.println("/stream");
   } else {
-    Serial.print("Wi-Fi PEO-Camera ready without camera; status at http://");
-    Serial.print(WiFi.softAPIP());
-    Serial.println(":81/");
+    Serial.print("Wi-Fi PEO-Camera ready without camera at ");
+    Serial.println(WiFi.softAPIP());
   }
   return true;
 }

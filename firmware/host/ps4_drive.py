@@ -39,7 +39,7 @@ def main():
     parser = argparse.ArgumentParser(
         description="Send gamepad left/right stick tank-drive commands to the ESP32."
     )
-    parser.add_argument("--host", default="192.168.4.1", help="ESP32 Wi-Fi IP")
+    parser.add_argument("--host", default="192.168.4.2", help="Motor board IP (default 192.168.4.2)")
     parser.add_argument("--port", type=int, default=4210, help="ESP32 UDP port")
     parser.add_argument("--left-axis", type=int, help="Raw joystick axis override for left-stick Y")
     parser.add_argument("--right-axis", type=int, help="Raw joystick axis override for right-stick Y")

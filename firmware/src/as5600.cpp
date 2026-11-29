@@ -179,7 +179,7 @@ const char* encoderStateName(EncoderState state) {
 
 void startWheelEncoders() {
   if (!encoderConfig::enabled) return;
-  // The camera driver uses I2C1 in this build. Wire uses I2C0.
+  // Wire (I2C0) serves the left encoder; the right one is bit-banged.
   leftBusReady = Wire.begin(encoderConfig::leftSdaPin, encoderConfig::leftSclPin, 100000);
   if (leftBusReady) Wire.setTimeOut(4);
   pinMode(encoderConfig::rightSdaPin, OUTPUT_OPEN_DRAIN);

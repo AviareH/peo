@@ -3,10 +3,12 @@
 #include "as5600.h"
 
 namespace encoderConfig {
-constexpr int leftSdaPin = 1;
-constexpr int leftSclPin = 14;
-constexpr int rightSdaPin = 38;
-constexpr int rightSclPin = 39;
+// Motor board (classic ESP32). Left uses hardware I2C0, right is bit-banged.
+// Tie each AS5600's DIR pin to GND.
+constexpr int leftSdaPin = 21;
+constexpr int leftSclPin = 22;
+constexpr int rightSdaPin = 18;
+constexpr int rightSclPin = 19;
 constexpr int leftDirection = 1;
 constexpr int rightDirection = -1;
 
