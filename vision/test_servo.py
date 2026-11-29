@@ -17,6 +17,10 @@ from tape_run import run_tape, servo_command
 from test_tape import lane, synthetic_calibration
 
 
+def _sign_of(x):
+    return (x > 0) - (x < 0)
+
+
 def route(mode="follow", heading=0., centre=0., cross_ahead=None, turn_dir=0, reason=None, target=None):
     return SimpleNamespace(mode=mode, heading=heading, centre=centre, cross_ahead=cross_ahead,
                            turn_dir=turn_dir, reason=reason if reason is not None else {
@@ -103,7 +107,7 @@ class ServoTests(unittest.TestCase):
             self.assertIsInstance(command.right, int)
             json.dumps(command.summary(), allow_nan=False)
 
-    def run_corner(self, direction, heading_deg=90, dt=.06, reading=None):
+    def run_corner(self, direction, heading_deg=90, dt=.06, reading=None, lines=True):
         """Start a corner from a planner turn and step until it ends; return (command, seconds)."""
         command = self.step(route("turn", heading=direction * math.radians(heading_deg), turn_dir=direction))
         self.assertEqual(command.phase, "corner")
@@ -112,15 +116,15 @@ class ServoTests(unittest.TestCase):
             if command.phase != "corner":
                 break
             # Mid-turn readings are ignored: feed nonsense to prove it.
-            command = self.step(route("turn", heading=reading if reading is not None else math.radians(-43),
-                                      turn_dir=direction), dt=dt)
+            heading = (reading if reading is not None else math.radians(-43)) if lines else None
+            command = self.step(route("turn", heading=heading, turn_dir=direction), dt=dt)
         return command, self.t - start
 
     def test_corner_is_a_timed_quarter_turn_at_the_rate_for_that_direction(self):
         for direction, rate in ((1, self.cfg.left_turn_dps), (-1, self.cfg.right_turn_dps)):
             with self.subTest(direction=direction):
                 self.servo, self.t = ServoController(self.cfg), 0.
-                command, seconds = self.run_corner(direction)
+                command, seconds = self.run_corner(direction, lines=False)  # pure timer: no tape in view
                 self.assertEqual((command.left, command.right, command.reason), (0, 0, "corner_done"))
                 expected = (90 - self.cfg.turn_coast_deg) / rate - self.cfg.command_latency_s
                 self.assertAlmostEqual(seconds, expected, delta=.15)
@@ -138,18 +142,46 @@ class ServoTests(unittest.TestCase):
                                  (-direction * self.cfg.turn_pwm, direction * self.cfg.turn_pwm))
 
     def test_corner_ignores_frozen_mid_turn_readings(self):
-        # Live, the reading froze at -43 degrees for 4 s and the robot spun for 17 s.
+        # Live, the reading froze at -43 degrees for 4 s and the robot spun for 17 s. Now the
+        # turn ends by the timer, waiting at most corner_extend times as long for the camera.
         command, seconds = self.run_corner(-1, reading=math.radians(-43))
         self.assertEqual(command.reason, "corner_done")
-        self.assertLess(seconds, 90 / self.cfg.right_turn_dps + .5)
+        self.assertLess(seconds, 90 / self.cfg.right_turn_dps * self.cfg.corner_extend + .5)
+
+    def simulate_corner(self, direction, speed_factor):
+        """A robot turning speed_factor times the configured rate; the planner reports the
+        lane folded to +-45 degrees as the camera sees it. Returns (reason, degrees off)."""
+        self.servo, self.t = ServoController(self.cfg), 0.
+        rate = self.cfg.left_turn_dps if direction > 0 else self.cfg.right_turn_dps
+        turned = 0.
+        fold = lambda d: (d + 45) % 90 - 45
+        command = self.step(route("turn", heading=direction * math.radians(90), turn_dir=direction))
+        for _ in range(400):
+            if command.phase != "corner":
+                break
+            if _sign_of(command.right) == direction and _sign_of(command.left) == -direction:
+                turned += rate * speed_factor * .06
+            seen = fold(direction * (90 - turned))
+            command = self.step(route("turn", heading=math.radians(seen), turn_dir=direction))
+        return command.reason, 90 - turned
+
+    def test_camera_ends_the_turn_when_the_new_lane_lines_up(self):
+        # Turning far faster or slower than the setting still ends within 15 degrees of the
+        # new lane (the live right turn was set to 17 deg/s and ran much faster).
+        for direction in (1, -1):
+            for factor in (2.0, 1.0, .65):
+                with self.subTest(direction=direction, factor=factor):
+                    reason, off = self.simulate_corner(direction, factor)
+                    self.assertIn(reason, ("corner_aligned", "corner_done"))
+                    self.assertLess(abs(off), 15)
 
     def test_askew_robot_turns_what_the_planner_sees_within_bounds(self):
-        _, near = self.run_corner(1, heading_deg=75)
+        _, near = self.run_corner(1, heading_deg=75, lines=False)
         self.servo, self.t = ServoController(self.cfg), 0.
-        _, far = self.run_corner(1, heading_deg=100)
+        _, far = self.run_corner(1, heading_deg=100, lines=False)
         self.assertLess(near, far)
         self.servo, self.t = ServoController(self.cfg), 0.
-        _, capped = self.run_corner(1, heading_deg=170)
+        _, capped = self.run_corner(1, heading_deg=170, lines=False)
         self.assertLessEqual(capped, (self.cfg.max_corner_deg - self.cfg.turn_coast_deg) / self.cfg.left_turn_dps + .1)
 
     def test_after_the_corner_lane_following_lines_up_the_rest(self):

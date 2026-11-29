@@ -74,6 +74,10 @@ class ServoSettings:
     min_corner_deg: float = 60.      # timed corner turn: the planner's quarter turn, kept within these
     max_corner_deg: float = 110.
     corner_margin_s: float = 3.      # a corner that takes this much longer than planned is stopped
+    corner_align_after_deg: float = 30.  # camera may end a corner once the timer says this much has turned
+    corner_align_deg: float = 10.    # ... when it sees a lane within this of straight ahead
+    corner_align_frames: int = 2     # ... on this many frames in a row
+    corner_extend: float = 1.6       # turn up to this times the timed amount while waiting for that
     max_spin_s: float = 3.           # longest in-place spin outside a corner
     post_corner_s: float = 1.5       # after a corner, read +-90 deg planner headings as the new lane
     no_corner_after_s: float = 1.5   # ... and for this much longer, never start another corner
@@ -96,6 +100,8 @@ class ServoSettings:
                 and self.slow_zone_m > 0 and self.pivot_tolerance_m >= 0 and self.max_creep_m >= 0
                 and self.turn_coast_deg >= 0 and 0 < self.min_corner_deg <= 90 <= self.max_corner_deg < 180
                 and self.corner_margin_s > 0 and self.max_spin_s > 0
+                and 0 <= self.corner_align_after_deg < 80 and 0 < self.corner_align_deg < 30
+                and self.corner_align_frames >= 1 and self.corner_extend >= 1
                 and self.post_corner_s >= 0 and self.slew_pwm_per_s > 0 and self.max_dt_s > 0):
             raise ValueError("Invalid servo settings")
 
@@ -144,6 +150,7 @@ class _Corner:
     spin_needed: float = 0.          # seconds of spinning for that angle
     spin_s: float = 0.               # seconds spun so far
     allowed_s: float = 10.           # stop and latch if the whole corner takes longer
+    aligned: int = 0                 # frames in a row the camera has seen a lane lined up
 
 
 @dataclass
@@ -347,7 +354,7 @@ class ServoController:
         angle = min(cfg.max_corner_deg, max(cfg.min_corner_deg, direction * math.degrees(remaining)))
         rate = math.degrees(self._turn_rate(direction))
         spin_needed = max(0., (angle - cfg.turn_coast_deg) / rate - cfg.command_latency_s)
-        allowed = spin_needed + cfg.corner_margin_s + creep / self._speed(cfg.min_drive_pwm)
+        allowed = spin_needed * cfg.corner_extend + cfg.corner_margin_s + creep / self._speed(cfg.min_drive_pwm)
         self._corner = _Corner(direction, now, creep, angle_deg=angle, spin_needed=spin_needed, allowed_s=allowed)
         self._pivot = self._pivot_t = None
         self._spinning = False
@@ -381,12 +388,30 @@ class ServoController:
                 return self._halt("corner_creep_blind", **extra)
             p = cfg.min_drive_pwm
             return self._output(p, p, "creep", "corner_creep", pivot_m=c.creep_m, **extra)
+        turned = math.degrees(rate) * c.spin_s
+        if route is not None and route.heading is not None and turned >= cfg.corner_align_after_deg:
+            # The camera sees a lane lined up straight ahead only at 0, 90, 180 ... degrees of
+            # turn, and at 0 it is ignored (turned < corner_align_after_deg). So the first
+            # lined-up view once the turn is under way is the new lane, whether the turning
+            # rate setting is too fast or too slow. A live right turn saw the new lane at
+            # about 60 % of its timed turn, ignored it, and finished 130 degrees off.
+            fold = (math.degrees(route.heading) + 45) % 90 - 45
+            c.aligned = c.aligned + 1 if abs(fold) <= cfg.corner_align_deg else 0
+            if c.aligned >= cfg.corner_align_frames:
+                return self._finish_corner(now, "corner_aligned", **extra)
         if c.spin_s >= c.spin_needed:
-            # Turned the timed amount: lane following lines up the rest from the camera.
-            self._corner = None
-            self._settle_until = now + cfg.post_corner_s
-            return self._halt("corner_done", **extra)
+            # Turned the timed amount. If the camera sees tape but not yet the new lane,
+            # the turn is running slow: keep going, up to corner_extend times the timed
+            # amount. With no tape in view, never turn blind past the timer.
+            camera_has_lines = route is not None and route.heading is not None
+            if not camera_has_lines or c.spin_s >= c.spin_needed * cfg.corner_extend:
+                return self._finish_corner(now, "corner_done", **extra)
         return self._spin(c.direction, "corner", "corner_turn", **extra)
+
+    def _finish_corner(self, now, reason, **extra):
+        self._corner = None
+        self._settle_until = now + self.cfg.post_corner_s
+        return self._halt(reason, **extra)
 
     def _turn_rate(self, direction):
         """Measured turning rate in place (rad/s); left and right differ on this robot."""
