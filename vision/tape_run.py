@@ -46,10 +46,36 @@ def obstacle_summary(route, points=False):
     return summary
 
 
+SERVO_MAX_AGE_S = .25  # the motor board's own vision timeout
+
+
+def servo_command(controller, route, candidate, armed, now):
+    """This frame's side PWMs; zero unless armed, calibrated, fresh and planned."""
+    if not armed:
+        return controller.stop("actuation_disarmed", now, keep_state=False)
+    if candidate.calibration != "valid":
+        return controller.stop("calibration_" + candidate.calibration, now)
+    if (route is None or not candidate.fresh_at(now) or candidate.reason == "stale_frame"
+            or now - candidate.received_monotonic_s >= SERVO_MAX_AGE_S):
+        return controller.stop("stale_frame", now)
+    return controller.update(route, now)
+
+
+def servo_text(command, sink):
+    if command is None:
+        return None
+    text = f"SERVO {command.phase.upper()}: L {command.left:+d}  R {command.right:+d}   ({command.reason})"
+    status = getattr(sink, "status", None)
+    if isinstance(status, dict) and "left_pwm" in status:
+        text += f"   |   board {status['state']}"
+    return text
+
+
 def run_tape(args, source, sink=None):
     run_id = uuid4().hex
     live = bool(args.stream)
-    actuate = sink is None and (args.actuate is not None or args.actuate_encoders)
+    servo = bool(getattr(args, "servo", False))
+    actuate = sink is None and (args.actuate is not None or args.actuate_encoders or servo)
     armed = actuate and not args.preview
     cal = None
     calibration = "required"
@@ -60,6 +86,11 @@ def run_tape(args, source, sink=None):
     recovery = SingleLineRecovery()
     obstacle_settings = getattr(args, "obstacle_settings", None)
     ground = GroundPlanner(obstacles=obstacle_settings) if args.tape_planner == "ground" else None
+    controller = None
+    if servo:
+        from servo import ServoController, ServoSettings
+        controller = ServoController(getattr(args, "servo_settings", None) or ServoSettings())
+    command = None
     raw_writer = raw_path = None
     recorded = 0
     with ExitStack() as resources:
@@ -72,9 +103,14 @@ def run_tape(args, source, sink=None):
             # Registered first so it closes last, after the final STOP is sent and logged.
             resources.callback(blackbox.close)
             blackbox.record("note", event="start", actuation=actuate, encoders=bool(args.actuate_encoders),
-                            planner=args.tape_planner, step_limits=asdict(args.step_limits))
+                            planner=args.tape_planner, step_limits=asdict(args.step_limits), servo=servo,
+                            servo_settings=asdict(controller.cfg) if controller else None)
             print(f"Black box: {blackbox.path}")
-        if actuate:
+        if actuate and servo:
+            from esp32_drive import Esp32VelocitySink
+            sink = Esp32VelocitySink(args.drive_host, recorder=blackbox.record if blackbox else None)
+            resources.callback(sink.close)
+        elif actuate:
             from esp32_drive import Esp32DriveSink
             sink = Esp32DriveSink(args.drive_host, *(args.actuate or ()),
                                   recorder=blackbox.record if blackbox else None)
@@ -106,6 +142,7 @@ def run_tape(args, source, sink=None):
                          calibration_error=detail, rotate=args.rotate, max_width=args.max_width,
                          debug=args.debug, start_seconds=args.start_seconds,
                          tape_planner=args.tape_planner, drive_host=args.drive_host if live else None,
+                         servo_settings=asdict(controller.cfg) if controller else None,
                          obstacle_settings=asdict(obstacle_settings) if obstacle_settings else None,
                          blackbox_file=str(blackbox.path) if blackbox else None)
             reason = "source_failure"
@@ -169,10 +206,13 @@ def run_tape(args, source, sink=None):
                 processing_ms = (time.perf_counter() - started) * 1000
                 if not candidate.fresh_at(now):
                     candidate = candidate.stop("stale_frame")
+                if controller is not None:
+                    command = servo_command(controller, ground_route, candidate, armed, now)
                 drive_mode = capture.drive_mode if live else None
                 overlay = render_tape(frame, route, candidate, cal, args.tape_settings,
                                       processing_ms, (now-received)*1000, args.debug, armed,
-                                      actuate and args.preview, side_panel, obstacle_px)
+                                      actuate and args.preview, side_panel, obstacle_px,
+                                      servo_text(command, sink))
                 if writer is None:
                     output_size = overlay.shape[1::-1]
                     writer = cv2.VideoWriter(str(video_path), cv2.VideoWriter_fourcc(*"mp4v"),
@@ -202,7 +242,15 @@ def run_tape(args, source, sink=None):
                         elif key in (ord("s"), ord("S")):
                             armed = False
                 # Publication checks the clock again after rendering and writer/window setup.
-                if actuate and not armed:
+                if controller is not None and actuate:
+                    if armed != was_armed:
+                        command = servo_command(controller, ground_route, candidate, armed, time.monotonic())
+                    if actuate and not armed:
+                        stopped = sink.publish(candidate.stop("actuation_disarmed"), command)
+                        published = candidate.stop("stale_frame") if stopped.reason == "stale_frame" else candidate
+                    else:
+                        published = sink.publish(candidate, command)
+                elif actuate and not armed:
                     stopped = sink.publish(candidate.stop("actuation_disarmed"))
                     published = candidate.stop("stale_frame") if stopped.reason == "stale_frame" else candidate
                 else:
@@ -214,12 +262,13 @@ def run_tape(args, source, sink=None):
                                     detection=published.detection, **action_summary(published.actions),
                                     target_m=published.target_left_forward_m,
                                     ground_mode=ground_route.mode if ground_route is not None else None,
+                                    **(command.summary() if command is not None else {}),
                                     **obstacle_summary(ground_route))
                 stop_changed = not published.actions and published != candidate
                 if stop_changed or armed != was_armed:
                     overlay = render_tape(frame, route, published, cal, args.tape_settings,
                                           processing_ms, age_ms, args.debug, armed, actuate and args.preview,
-                                          side_panel, obstacle_px)
+                                          side_panel, obstacle_px, servo_text(command, sink))
                     if live:
                         draw_drive_mode(overlay, drive_mode)
                     if args.preview:
@@ -229,6 +278,7 @@ def run_tape(args, source, sink=None):
                              drive_mode=drive_mode,
                              actuation_armed=armed,
                              esp32_control=sink.status if actuate else None,
+                             servo=command.summary() if command is not None else None,
                              source_time_ms=position if math.isfinite(position) else None,
                              source_size=source_size, processed_size=size,
                              frame_age_ms=round(age_ms, 3), processing_ms=round(processing_ms, 3),

@@ -165,3 +165,112 @@ class Esp32DriveSink:
                 self._send(now, move)
         finally:
             self._sock.close()
+
+
+class Esp32VelocitySink:
+    """Continuous side speeds for `--servo`: one `VEL,<seq>,<session>,<left>,<right>` per frame.
+
+    PWMs are signed -255..255, positive forward. The board accepts them only in
+    its current autonomous session, which is learned from the `CV,<echo>,<session>,
+    <move>,<state>` replies; until then (and in MANUAL) only the status poll
+    `VEL,<seq>,0,0,0` is sent. Motion is sent only for a fresh (< 250 ms),
+    calibrated frame with a recent reply; everything else sends zeros, and the
+    board itself stops when no packet arrives for 250 ms.
+    """
+
+    def __init__(self, host, clock=monotonic, recorder=None):
+        self._record = recorder
+        self._sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        try:
+            self._sock.connect((host, 4210))
+            self._sock.setblocking(False)
+        except OSError:
+            self._sock.close()
+            raise
+        self._clock = clock
+        self._sequence = self._reply = 0
+        self._session = 0
+        self._state = "UNKNOWN"
+        self.sent = (0, 0)
+        self.sent_reason = "not_sent"
+
+    @property
+    def status(self):
+        fresh = self._status_fresh(self._clock())
+        return {"state": self._state if fresh else "UNKNOWN", "session": self._session,
+                "left_pwm": self.sent[0], "right_pwm": self.sent[1], "reason": self.sent_reason}
+
+    def _status_fresh(self, now):
+        return self._reply > 0 and 0 <= now - self._reply / 1_000_000 < VISION_TIMEOUT_S
+
+    def _receive(self, now):
+        for _ in range(32):
+            try:
+                packet = self._sock.recv(64)
+            except OSError:
+                break
+            try:
+                tag, echo, session, move, state = packet.decode("ascii").split(",")
+                echo, session, move = int(echo), int(session), int(move)
+            except ValueError:
+                continue
+            if (tag != "CV" or not self._reply < echo <= self._sequence or
+                    not 0 <= now - echo / 1_000_000 < VISION_TIMEOUT_S):
+                continue
+            if state == "MANUAL":
+                if session != 0:
+                    continue
+            elif state not in AUTONOMOUS_STATES or session <= 0:
+                continue
+            self._reply = echo
+            self._session, self._state = session, state
+            if self._record:
+                self._record("reply", seq=echo, session=session, move=move, state=state)
+
+    def _send(self, now, left, right, reason):
+        self._sequence = max(self._sequence + 1, int(now * 1_000_000))
+        session = self._session if self._state in AUTONOMOUS_STATES else 0
+        if not session:
+            left = right = 0
+        self.sent, self.sent_reason = (left, right), reason
+        packet = f"VEL,{self._sequence},{session},{left},{right}".encode("ascii")
+        if self._record:
+            self._record("send", tag="VEL", seq=self._sequence, session=session, move=0,
+                         left=left, right=right, reason=reason)
+        try:
+            self._sock.send(packet)
+        except OSError:
+            pass  # The board stops by itself when packets stop arriving.
+
+    def publish(self, proposal, command=None):
+        """Send this frame's command (a servo WheelCommand, or None for zeros)."""
+        now = self._clock()
+        self._receive(now)
+        fresh = (proposal.frame_id is not None and proposal.fresh_at(now)
+                 and now - proposal.received_monotonic_s < VISION_TIMEOUT_S)
+        if proposal.frame_id is not None and not fresh:
+            proposal = proposal.stop("stale_frame")
+        left = right = 0
+        reason = command.reason if command is not None else proposal.reason
+        if command is None or not command.moving:
+            pass
+        elif not fresh:
+            reason = "stale_frame"
+        elif proposal.calibration != "valid":
+            reason = "calibration_" + proposal.calibration
+        elif not self._status_fresh(now) or self._state not in AUTONOMOUS_STATES:
+            reason = "board_not_autonomous"
+        elif self._state == "FAULT":
+            reason = "board_fault"
+        else:
+            left, right = (max(-255, min(255, int(v))) for v in (command.left, command.right))
+        self._send(now, left, right, reason)
+        return proposal
+
+    def close(self):
+        try:
+            now = self._clock()
+            self._receive(now)
+            self._send(now, 0, 0, "close")
+        finally:
+            self._sock.close()
