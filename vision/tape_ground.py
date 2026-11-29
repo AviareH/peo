@@ -51,6 +51,7 @@ class GroundSettings:
     # copy. Recorded runs: 236+ when clear, under ~105 with a finger over it.
     min_sharpness: float = 150.
     min_evidence_m: float = .30    # total tape length needed to choose a heading
+    lock_direction_m: float = .45  # corner direction no longer changes with the pivot this close
     # Widest patch kept as tape, in metres at its distance. Tape is 4.8 cm; seen along
     # its length or blurred it looks a little wider. Glare from ceiling lights is a
     # broad blob and is dropped.
@@ -447,7 +448,11 @@ class GroundPlanner:
             cross_in = crossing[0] - tw
             route.cross_ahead = cross_in
             pivot = cross_in - half
-            if not self.turning:  # mid-turn, old lines look like corners
+            # Close to the pivot only the crossing line is left in view, so the evidence
+            # for the open side fades. A direction decided further out is kept from here
+            # on (a live run forgot a clear right turn 15 cm from the pivot and stopped).
+            locked = self.corner_dir and pivot <= cfg.lock_direction_m
+            if not self.turning and not locked:  # mid-turn, old lines look like corners
                 # Accumulate evidence over frames so a changing viewpoint
                 # cannot flip a direction that was already clear.
                 self.corner_vote = float(np.clip(.85 * self.corner_vote +
