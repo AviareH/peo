@@ -37,6 +37,8 @@ def _wrap(angle):
 
 
 def _sign(x):
+    # float() first: planner values can be NumPy scalars, whose booleans cannot be subtracted.
+    x = float(x)
     return (x > 0) - (x < 0)
 
 

@@ -1,4 +1,4 @@
-import json
+﻿import json
 import math
 from pathlib import Path
 import sys
@@ -87,6 +87,21 @@ class ServoTests(unittest.TestCase):
         self.assertEqual(command.phase, "corner")
         self.assertGreater(command.left, 0)
         self.assertLess(command.right, 0)
+
+    def test_numpy_values_from_the_planner_work_in_every_phase(self):
+        # The real planner returns NumPy scalars; a live run crashed on them at the first corner.
+        import numpy as np
+        f = np.float64
+        frames = ([route(heading=f(.05), centre=f(.08))] * 5
+                  + [route("approach", heading=f(.02), centre=f(.03), cross_ahead=f(d), turn_dir=-1)
+                     for d in (1.2, .9, .7, .55, .47)]
+                  + [route("turn", heading=f(-1.2), centre=f(.0), cross_ahead=f(.5), turn_dir=-1)] * 5
+                  + [route(heading=f(-.03), centre=f(-.02))] * 5)
+        for r in frames:
+            command = self.step(r)
+            self.assertIsInstance(command.left, int)
+            self.assertIsInstance(command.right, int)
+            json.dumps(command.summary(), allow_nan=False)
 
     def test_pivot_with_unknown_direction_stops(self):
         self.settle(route(cross_ahead=.8))
