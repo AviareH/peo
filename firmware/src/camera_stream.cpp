@@ -245,6 +245,14 @@ bool startCameraStreaming() {
     Serial.println("Wi-Fi startup failed");
     return false;
   }
+  // The default DHCP pool starts at .2, which is the motor board's fixed
+  // address. Hand laptops and phones .100 to .110 instead so they never clash.
+  const IPAddress apAddress(192, 168, 4, 1);
+  if (!WiFi.softAPConfig(apAddress, apAddress, IPAddress(255, 255, 255, 0),
+                         IPAddress(192, 168, 4, 100))) {
+    Serial.println("Wi-Fi address setup failed");
+    return false;
+  }
 
   if (!startStreamingServer()) {
     return false;
