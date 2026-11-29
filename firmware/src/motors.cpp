@@ -12,8 +12,10 @@ static TaskHandle_t motorTask = nullptr;
 
 // Each motor side uses one DRV8871; the paired motors run together.
 // Motor board (classic ESP32). Put a 2.2 kOhm resistor in series with each IN.
-const int MOTOR_A_IN1 = 25;  // left driver
-const int MOTOR_A_IN2 = 26;
+// Left driver: wired to GPIO 25 (IN1) and 26 (IN2), but its motors turned
+// backwards, so the two pins are swapped here instead of rewiring.
+const int MOTOR_A_IN1 = 26;
+const int MOTOR_A_IN2 = 25;
 const int MOTOR_B_IN1 = 32;  // right driver
 const int MOTOR_B_IN2 = 33;
 
