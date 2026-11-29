@@ -73,7 +73,8 @@ static void motorCommandReceiverTask(void* parameters) {
           packet[bytesRead] = '\0';
           const uint64_t peer = (uint64_t(uint32_t(commandSocket.remoteIP())) << 16) |
                                 commandSocket.remotePort();
-          if (std::strncmp(packet, "CV,", 3) == 0 || std::strncmp(packet, "ENC,", 4) == 0) {
+          if (std::strncmp(packet, "CV,", 3) == 0 || std::strncmp(packet, "ENC,", 4) == 0 ||
+              std::strncmp(packet, "VEL,", 4) == 0) {
             VisionRequest request{};
             if (input.isPadHost(peer) && VisionRequest::parse(packet, request)) {
               const IPAddress remote = commandSocket.remoteIP();

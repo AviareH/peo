@@ -223,6 +223,20 @@ request sequence and reports the current move ID and `MANUAL`, `IDLE`,
 `RUNNING`, `DONE`, `STOPPED`, or `FAULT`. A mode change or controller timeout
 invalidates the session. Commands must come from the active PS4 sender's IP.
 
+### Streamed wheel speeds
+
+`VEL,sequence,session,left,right` sets signed PWM per side, -255 to 255,
+positive forward. The laptop sends it every 50-70 ms. It uses the same session
+and increasing sequence as `CV`, and other packets are ignored but still get the
+status reply. `VEL,sequence,0,0,0` is a status poll and never moves. Speeds
+apply at once with the fast ramp, and a zero side stops at once. Each valid `VEL`
+renews a 250 ms lease; without one the board zeros PWM and reports `STOPPED`.
+A `VEL` aborts a `CV` or `ENC` move in progress, and a new `CV` or `ENC` move
+replaces the stream. The reply is the `CV` status reply, with `RUNNING` while
+either speed is non-zero and `IDLE` when both are zero. Share back to manual,
+a new session and the controller timeout stop it as for `CV`. After a `FAULT`
+the board ignores `VEL` until the next session.
+
 ## Motor driver
 
 The two DRV8871s use 3.3 V logic from the ESP32 and 20 kHz PWM. Either input

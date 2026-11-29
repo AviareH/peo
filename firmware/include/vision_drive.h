@@ -7,14 +7,36 @@ struct VisionRequest {
   unsigned long long sequence, session, move;
   int turn, drive;
   bool encoder;
+  // VEL packets stream signed PWM per side instead of a discrete move.
+  bool velocity;
+  int left, right;
 
   VisionRequest(unsigned long long sequence = 0, unsigned long long session = 0,
                 unsigned long long move = 0, int turn = 0, int drive = 0, bool encoder = false)
-      : sequence(sequence), session(session), move(move), turn(turn), drive(drive), encoder(encoder) {}
+      : sequence(sequence), session(session), move(move), turn(turn), drive(drive), encoder(encoder),
+        velocity(false), left(0), right(0) {}
+
+  static VisionRequest speeds(unsigned long long sequence, unsigned long long session, int left, int right) {
+    VisionRequest request(sequence, session);
+    request.velocity = true;
+    request.left = left;
+    request.right = right;
+    return request;
+  }
 
   static bool parse(const char* text, VisionRequest& request) {
     char extra;
     constexpr uint64_t maxSequence = 9999999999999999ULL;
+    if (std::strncmp(text, "VEL,", 4) == 0) {
+      request = speeds(0, 0, 0, 0);
+      const int fields = std::sscanf(text + 4, "%16llu,%16llu,%4d,%4d%c", &request.sequence,
+                                     &request.session, &request.left, &request.right, &extra);
+      return fields == 4 && request.sequence > 0 && request.sequence <= maxSequence &&
+             request.session <= maxSequence && request.left >= -255 && request.left <= 255 &&
+             request.right >= -255 && request.right <= 255;
+    }
+    request.velocity = false;
+    request.left = request.right = 0;
     request.encoder = std::strncmp(text, "ENC,", 4) == 0;
     if (!request.encoder && std::strncmp(text, "CV,", 3) != 0) return false;
     const int fields = std::sscanf(text + (request.encoder ? 4 : 3), "%16llu,%16llu,%16llu,%5d,%5d%c",
@@ -56,16 +78,21 @@ class VisionDrive {
       case Phase::Done: return "DONE";
       case Phase::Stopped: return "STOPPED";
       case Phase::Fault: return "FAULT";
+      case Phase::Streaming: return streamLeft || streamRight ? "RUNNING" : "IDLE";
       default: return "RUNNING";
     }
   }
 
   InputAction receive(const VisionRequest& request, uint32_t now, MotorCommand& pwm,
                       const EncoderSample& sample = {}) {
-    if (!activeSession || request.session != activeSession || !request.move ||
-        request.sequence <= lastSequence || request.move < current.move) {
+    if (!activeSession || request.session != activeSession || request.sequence <= lastSequence) {
       return InputAction::Ignore;
     }
+    if (request.velocity) {
+      lastSequence = request.sequence;
+      return stream(request, now, pwm);
+    }
+    if (!request.move || request.move < current.move) return InputAction::Ignore;
     lastSequence = request.sequence;
     if (phase == Phase::Fault) return InputAction::Ignore;
     if (request.move == current.move) {
@@ -80,6 +107,7 @@ class VisionDrive {
       phase = Phase::Stopped;
       return InputAction::Stop;
     }
+    // A new move replaces any VEL stream; it never interrupts another move.
     if (running()) return InputAction::Ignore;
 
     current = request;
@@ -94,6 +122,11 @@ class VisionDrive {
   }
 
   InputAction update(uint32_t now, MotorCommand& pwm, const EncoderSample& sample = {}) {
+    if (phase == Phase::Streaming) {
+      if (now - lastVision < visionTimeoutMs) return InputAction::Ignore;
+      phase = Phase::Stopped;
+      return InputAction::Stop;
+    }
     if (!running()) return InputAction::Ignore;
     if (now - lastVision >= visionTimeoutMs) {
       phase = Phase::Stopped;
@@ -134,7 +167,7 @@ class VisionDrive {
   }
 
  private:
-  enum class Phase { Idle, Turning, BetweenPhases, Driving, Done, Stopped, Fault };
+  enum class Phase { Idle, Turning, BetweenPhases, Driving, Done, Stopped, Fault, Streaming };
   static constexpr uint32_t visionTimeoutMs = 250;
   static constexpr uint32_t turnPauseMs = 60;
   // Motor power for autonomous moves (of 255). 80 did not move the robot on the floor
@@ -176,6 +209,18 @@ class VisionDrive {
 
   static bool fresh(const EncoderSample& sample, uint32_t now) {
     return sample.valid && now - sample.sampledAt < 40;
+  }
+
+  // Apply streamed speeds at once, aborting any discrete move. Each valid VEL renews the
+  // 250 ms lease; a zero side stops at once instead of ramping down.
+  InputAction stream(const VisionRequest& request, uint32_t now, MotorCommand& pwm) {
+    if (phase == Phase::Fault) return InputAction::Ignore;
+    phase = Phase::Streaming;
+    streamLeft = request.left;
+    streamRight = request.right;
+    lastVision = now;
+    pwm = {streamLeft, streamRight, true, rampStep};
+    return InputAction::Drive;
   }
 
   InputAction fault() {
@@ -223,4 +268,5 @@ class VisionDrive {
   Phase phase = Phase::Idle;
   uint32_t lastVision = 0;
   uint32_t phaseStarted = 0;
+  int streamLeft = 0, streamRight = 0;
 };

@@ -1,4 +1,4 @@
-﻿#include "../include/drive_input.h"
+#include "../include/drive_input.h"
 #include "../include/vision_drive.h"
 #include <cassert>
 
@@ -108,10 +108,81 @@ static void testTurnOnly() {
   assert(vision.update(230, pwm) == Action::Ignore);
 }
 
+static void testVelocityStream() {
+  using Action = InputAction;
+  VisionDrive vision;
+  MotorCommand pwm{};
+  VisionRequest speeds;
+  assert(VisionRequest::parse("VEL,1,100,-255,255", speeds));
+  assert(speeds.velocity && speeds.left == -255 && speeds.right == 255 && !speeds.move);
+  assert(!VisionRequest::parse("VEL,1,100,256,0", speeds));
+  assert(!VisionRequest::parse("VEL,1,100,0,-256", speeds));
+  assert(!VisionRequest::parse("VEL,1,100,10000,0", speeds));
+  assert(!VisionRequest::parse("VEL,0,100,10,10", speeds));
+  assert(!VisionRequest::parse("VEL,1,100,10,10x", speeds));
+  assert(!VisionRequest::parse("VEL,1,100,10", speeds));
+  assert(VisionRequest::parse("CV,1,100,1,0,100", speeds) && !speeds.velocity);
+
+  // Manual mode and the status poll never move.
+  assert(VisionRequest::parse("VEL,1,0,0,0", speeds));
+  assert(vision.receive(speeds, 0, pwm) == Action::Ignore);
+  assert(std::strcmp(vision.state(), "MANUAL") == 0);
+  vision.setSession(100);
+  assert(VisionRequest::parse("VEL,2,0,0,0", speeds));
+  assert(vision.receive(speeds, 0, pwm) == Action::Ignore);
+  assert(std::strcmp(vision.state(), "IDLE") == 0);
+  assert(vision.receive(VisionRequest::speeds(3, 101, 100, 100), 0, pwm) == Action::Ignore);
+
+  // Speeds apply at once with the fast ramp; a zero side cuts.
+  pwm = {};
+  assert(vision.receive(VisionRequest::speeds(4, 100, 150, 0), 10, pwm) == Action::Drive);
+  assert(pwm.leftSpeed == 150 && pwm.rightSpeed == 0 && pwm.cutZero && pwm.rampStep == 12);
+  assert(std::strcmp(vision.state(), "RUNNING") == 0);
+  assert(vision.receive(VisionRequest::speeds(4, 100, 90, 90), 20, pwm) == Action::Ignore);
+  assert(vision.receive(VisionRequest::speeds(3, 100, 90, 90), 20, pwm) == Action::Ignore);
+  assert(pwm.leftSpeed == 150 && pwm.rightSpeed == 0);
+  assert(vision.receive(VisionRequest::speeds(5, 100, -90, 120), 60, pwm) == Action::Drive);
+  assert(pwm.leftSpeed == -90 && pwm.rightSpeed == 120);
+  assert(vision.update(309, pwm) == Action::Ignore);
+  assert(vision.update(310, pwm) == Action::Stop);  // 250 ms without a VEL
+  assert(std::strcmp(vision.state(), "STOPPED") == 0);
+  assert(vision.update(400, pwm) == Action::Ignore);
+
+  // Zero speeds stop and report IDLE.
+  assert(vision.receive(VisionRequest::speeds(6, 100, 80, 80), 500, pwm) == Action::Drive);
+  assert(vision.receive(VisionRequest::speeds(7, 100, 0, 0), 550, pwm) == Action::Drive);
+  assert(pwm.leftSpeed == 0 && pwm.rightSpeed == 0 && pwm.cutZero);
+  assert(std::strcmp(vision.state(), "IDLE") == 0);
+
+  // A VEL aborts a running CV move, and a new CV move replaces the stream.
+  assert(vision.receive({8, 100, 8, 0, 1000}, 600, pwm) == Action::Drive);
+  assert(std::strcmp(vision.state(), "RUNNING") == 0 && vision.move() == 8);
+  assert(vision.receive(VisionRequest::speeds(9, 100, 60, -60), 650, pwm) == Action::Drive);
+  assert(pwm.leftSpeed == 60 && pwm.rightSpeed == -60);
+  assert(vision.receive({10, 100, 8, 0, 1000}, 700, pwm) == Action::Ignore);  // old move stays dead
+  assert(vision.update(1650, pwm) == Action::Stop);  // stream lease, not the move, ends it
+  assert(std::strcmp(vision.state(), "STOPPED") == 0);
+  assert(vision.receive(VisionRequest::speeds(11, 100, 70, 70), 1700, pwm) == Action::Drive);
+  assert(vision.receive({12, 100, 12, 0, 200}, 1750, pwm) == Action::Drive);
+  assert(pwm.leftSpeed == 180 && pwm.rightSpeed == 180 && !pwm.cutZero);
+  assert(vision.update(1950, pwm) == Action::Stop);
+  assert(std::strcmp(vision.state(), "DONE") == 0);
+
+  // Leaving AUTONOMOUS or a new session drops the stream.
+  assert(vision.receive(VisionRequest::speeds(13, 100, 70, 70), 2100, pwm) == Action::Drive);
+  vision.setSession(0);
+  assert(vision.update(2400, pwm) == Action::Ignore);
+  assert(vision.receive(VisionRequest::speeds(14, 100, 70, 70), 2400, pwm) == Action::Ignore);
+  vision.setSession(200);
+  assert(vision.receive(VisionRequest::speeds(15, 100, 70, 70), 2400, pwm) == Action::Ignore);
+  assert(std::strcmp(vision.state(), "IDLE") == 0);
+}
+
 int main() {
   testVisionDrive();
   testEncoderDrive();
   testTurnOnly();
+  testVelocityStream();
   DriveInput input;
   MotorCommand pwm{};
   using Action = InputAction;
