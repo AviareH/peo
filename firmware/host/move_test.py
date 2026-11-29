@@ -58,7 +58,8 @@ def enc_packet(sequence, session, move, turn_mrad, drive_mm, tag="ENC"):
     return f"{tag},{sequence},{session},{move},{turn_mrad},{drive_mm}".encode("ascii")
 
 
-MAX_TIMED_MS = 1500                 # firmware limit for one timed phase
+MAX_TIMED_MS = 1500                 # firmware limit for one timed drive
+MAX_TIMED_TURN_MS = 7000            # firmware limit for one timed turn
 
 
 def timed_scale(duration_ms, measured):
@@ -199,7 +200,7 @@ def main():
     action.add_argument("--drive-ms", type=int, metavar="MS",
                         help=f"Timed drive, no encoders: run both sides forward this long (1..{MAX_TIMED_MS})")
     action.add_argument("--turn-ms", type=int, metavar="MS",
-                        help=f"Timed turn in place, no encoders: + left / - right (1..{MAX_TIMED_MS})")
+                        help=f"Timed turn in place, no encoders: + left / - right (1..{MAX_TIMED_TURN_MS})")
     parser.add_argument("--no-prompt", action="store_true", help="Do not ask for measurements")
     args = parser.parse_args()
     if args.drive_ms is not None or args.turn_ms is not None:
@@ -263,8 +264,10 @@ def timed(args, parser):
     """Timed move (what --actuate uses): measure the result to get ms per metre or per radian."""
     drive_ms = args.drive_ms or 0
     turn_ms = args.turn_ms or 0
-    if not 0 < abs(drive_ms or turn_ms) <= MAX_TIMED_MS or drive_ms < 0:
-        parser.error(f"Timed moves must be 1..{MAX_TIMED_MS} ms (turns may be negative for right)")
+    if (not (drive_ms or turn_ms) or (drive_ms and not 0 < drive_ms <= MAX_TIMED_MS)
+            or (turn_ms and not 0 < abs(turn_ms) <= MAX_TIMED_TURN_MS)):
+        parser.error(f"Timed drives must be 1..{MAX_TIMED_MS} ms and turns 1..{MAX_TIMED_TURN_MS} ms "
+                     "(negative turns go right)")
     robot = Robot(args.host)
     mode = robot.mode()
     if mode != "AUTONOMOUS":

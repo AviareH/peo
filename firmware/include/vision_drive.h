@@ -20,7 +20,8 @@ struct VisionRequest {
     const int fields = std::sscanf(text + (request.encoder ? 4 : 3), "%16llu,%16llu,%16llu,%5d,%5d%c",
                                   &request.sequence, &request.session, &request.move,
                                   &request.turn, &request.drive, &extra);
-    const int maxTurn = request.encoder ? 700 : 1500;
+    // Timed turns in place are slow (about 7 deg/s measured at power 200): allow up to 7 s.
+    const int maxTurn = request.encoder ? 700 : 7000;
     const int maxDrive = request.encoder ? 300 : 1500;
     return fields == 5 && request.sequence > 0 && request.sequence <= maxSequence &&
            request.session <= maxSequence && request.move <= request.sequence &&
@@ -139,7 +140,7 @@ class VisionDrive {
   // Motor power for autonomous moves (of 255). 80 did not move the robot on the floor
   // (2026-11-29); manual driving needs most of the stick. Turning in place skids, so it
   // gets more.
-  static constexpr int turnPwm = 200;
+  static constexpr int turnPwm = 255;  // full power: turning in place skids six wheels
   static constexpr int drivePwm = 180;
   // Manual driving ramps 3 per 10 ms, which takes 0.6 s to reach drive power: a
   // 0.4 s timed turn never moved the robot. Autonomous moves reach power in ~0.15 s.

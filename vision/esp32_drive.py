@@ -9,7 +9,8 @@ from tape_proposal import Drive, Turn
 
 
 VISION_TIMEOUT_S = .25
-MAX_PHASE_MS = 1500
+MAX_PHASE_MS = 1500        # longest timed drive the firmware accepts
+MAX_TURN_MS = 7000         # timed turns in place are slow (about 7 deg/s measured)
 AUTONOMOUS_STATES = ("IDLE", "RUNNING", "DONE", "STOPPED", "FAULT")
 
 
@@ -136,7 +137,7 @@ class Esp32DriveSink:
             drive = next((action for action in proposal.actions if isinstance(action, Drive)), None)
             turn_value = turn.angle_rad * self._turn_scale if turn else 0.
             drive_value = drive.distance_m * self._drive_scale if drive else 0.
-            max_turn, max_drive = (700, 300) if self._encoder else (MAX_PHASE_MS, MAX_PHASE_MS)
+            max_turn, max_drive = (700, 300) if self._encoder else (MAX_TURN_MS, MAX_PHASE_MS)
             valid_motion = ((.5 < drive_value <= max_drive) if drive else abs(turn_value) > .5)
             if (math.isfinite(turn_value) and abs(turn_value) <= max_turn and
                     math.isfinite(drive_value) and valid_motion):
