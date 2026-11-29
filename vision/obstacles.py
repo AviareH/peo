@@ -66,10 +66,10 @@ class ObstacleSettings:
     parallax_diff: float = 20.
     contact_margin_m: float = .04        # parallax first shows a little above the floor contact
     # Obstacle memory (log-odds per cell).
-    cell_m: float = .03
+    cell_m: float = .05
     hit: float = .8
     miss: float = .35
-    occupied: float = 2.6               # about four sightings in a row
+    occupied: float = 2.0               # two to three sightings (neighbouring cells count half)
     max_evidence: float = 4.
     decay: float = .998                  # per frame: about 7 s from sure to forgotten out of view
     forget_m: float = 2.5
@@ -444,11 +444,17 @@ class ObstacleDetector:
         if len(contacts):
             for c in np.floor(_apply(self.pose, contacts) / cfg.cell_m).astype(int):
                 hits.add((int(c[0]), int(c[1])))
+        # A contact jitters by a few centimetres from frame to frame, so a sighting also
+        # counts, at half weight, for the cells around it. Without this a box seen on
+        # every frame from 0.9 m was only confirmed at 0.43 m and the robot hit it.
+        near = {(x + dx, y + dy) for x, y in hits for dx in (-1, 0, 1) for dy in (-1, 0, 1)} - hits
         for key in hits:
             cells[key] = min(cells.get(key, 0.) + cfg.hit, cfg.max_evidence)
+        for key in near:
+            cells[key] = min(cells.get(key, 0.) + cfg.hit / 2, cfg.max_evidence)
         if len(free):
             seen = {(int(c[0]), int(c[1])) for c in np.floor(_apply(self.pose, free) / cfg.cell_m).astype(int)}
-            for key in seen - hits:
+            for key in seen - hits - near:
                 if key in cells:
                     cells[key] -= cfg.miss
         here = self.pose[:2, 2]

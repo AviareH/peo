@@ -224,6 +224,22 @@ class ServoTests(unittest.TestCase):
             command = self.step(r)
         self.assertEqual((command.left, command.right, command.reason), (0, 0, "spin_timeout"))
 
+    def test_detour_steers_for_the_offset_not_the_lane_centre(self):
+        # A live run planned a detour but steered for the lane centre and hit the box.
+        for detour, mode in ((-.25, "turn"), (.25, "avoid"), (-.25, "follow")):
+            with self.subTest(detour=detour, mode=mode):
+                self.servo, self.t = ServoController(self.cfg), 0.
+                r = route(mode, centre=0., reason="obstacle_detour")
+                r.detour, r.obstacle_status = detour, "detour"
+                command = self.settle(r, 8)
+                self.assertTrue(command.moving)
+                if detour < 0:
+                    self.assertGreater(command.left, command.right)   # heading right of the box
+                else:
+                    self.assertGreater(command.right, command.left)
+        plain = self.settle(route(centre=0.), 8)
+        self.assertEqual(plain.left, plain.right)
+
     def test_pivot_with_unknown_direction_stops(self):
         self.settle(route(cross_ahead=.8))
         command = self.step(route(cross_ahead=.47))

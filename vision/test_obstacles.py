@@ -41,9 +41,11 @@ class SceneTests(unittest.TestCase):
         near = 1.20 - pose[1]
         self.assertGreater(len(view.points), 5)
         self.assertAlmostEqual(view.points[:, 1].min(), near, delta=.05)
-        # Robot frame is + left, so the box spans -0.225 .. +0.025.
-        self.assertAlmostEqual(view.points[:, 0].min(), -.225, delta=.05)
-        self.assertAlmostEqual(view.points[:, 0].max(), .025, delta=.05)
+        # Robot frame is + left, so the box spans -0.225 .. +0.025. Memory cells are 5 cm and a
+        # sighting also counts for the cells around it, so edges may read up to a cell wider
+        # (the safe side).
+        self.assertAlmostEqual(view.points[:, 0].min(), -.225, delta=.07)
+        self.assertAlmostEqual(view.points[:, 0].max(), .025, delta=.07)
 
     def test_clear_floor_and_flat_marks_are_not_obstacles(self):
         flat = Box(-.05, 1.1, .20, .15, .002, (40, 40, 40))  # a dark mark painted on the floor

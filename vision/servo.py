@@ -62,6 +62,7 @@ class ServoSettings:
     k_heading: float = 1.0           # steering angle per radian of heading error
     k_offset: float = 1.0            # Stanley cross-track gain, 1/s
     max_cross_deg: float = 20.       # cap on the cross-track part, so an offset alone never turns in place
+    max_detour_cross_deg: float = 35.  # ... raised while going round an obstacle
     soft_mps: float = .10            # keeps the cross-track term finite at low speed
     max_steer_deg: float = 35.
     spin_enter_deg: float = 25.      # steering angle above which follow turns in place
@@ -94,7 +95,7 @@ class ServoSettings:
                 and self.command_latency_s >= 0 and self.latency_s >= 0
                 and self.front_m > 0 and self.effective_track_m > 0
                 and self.k_heading >= 0 and self.k_offset >= 0 and self.soft_mps > 0
-                and 0 <= self.max_cross_deg < 80
+                and 0 <= self.max_cross_deg < 80 and 0 <= self.max_detour_cross_deg < 80
                 and 0 < self.spin_exit_deg <= self.spin_enter_deg
                 and 0 < self.max_steer_deg < 80 and self.lane_half_m > 0
                 and self.slow_zone_m > 0 and self.pivot_tolerance_m >= 0 and self.max_creep_m >= 0
@@ -211,6 +212,8 @@ class ServoController:
             return self.stop(reason)  # blind turn we did not start: never guess
         if mode in ("follow", "approach") or (mode == "turn" and route.centre is not None):
             return self._follow(route, now)
+        if mode == "avoid" and getattr(route, "detour", None) is not None and route.centre is not None:
+            return self._follow(route, now, track_pivot=False)
         if mode == "avoid" and route.target is not None:
             return self._avoid(route)
         return self.stop(reason or f"mode_{mode}")
@@ -257,14 +260,14 @@ class ServoController:
         p = self.cfg.turn_pwm
         return self._output(-direction * p, direction * p, phase, reason, **extra)
 
-    def _steer_angle(self, heading, centre, base):
+    def _steer_angle(self, heading, centre, base, cross_cap_deg=None):
         cfg = self.cfg
         if centre is None:
             cross = 0.
         else:
             e = centre + cfg.front_m * math.sin(heading)   # lane centre relative to the robot's front
             cross = math.atan2(cfg.k_offset * e, self._speed(base) + cfg.soft_mps)
-            cap = math.radians(cfg.max_cross_deg)
+            cap = math.radians(cfg.max_cross_deg if cross_cap_deg is None else cross_cap_deg)
             cross = max(-cap, min(cap, cross))
         limit = math.radians(cfg.max_steer_deg)
         return max(-limit, min(limit, cfg.k_heading * heading + cross))
@@ -296,8 +299,15 @@ class ServoController:
                 pivot = self._pivot  # seen, or dead-reckoned since the crossing line left the view
             elif now - self._pivot_t >= 1.5:
                 self._pivot = self._pivot_t = None
+        cross_cap = None
+        detour = getattr(route, "detour", None)
+        if detour is not None and getattr(route, "obstacle_status", None) == "detour" and phase != "realign":
+            # Going round an obstacle: steer for the planner's sideways offset, not the lane
+            # centre, and allow a sharper cut to get there in time. (A live run planned a
+            # detour but kept steering for the centre and drove into the box.)
+            centre, phase, cross_cap = detour, "avoid", cfg.max_detour_cross_deg
         base = cfg.cruise_pwm
-        delta = self._steer_angle(heading, centre, base)
+        delta = self._steer_angle(heading, centre, base, cross_cap)
         base -= (cfg.cruise_pwm - cfg.min_drive_pwm) * min(1., abs(delta) / math.radians(cfg.max_steer_deg))
         extra = dict(steer_deg=math.degrees(delta), pivot_m=pivot)
         if pivot is not None:
