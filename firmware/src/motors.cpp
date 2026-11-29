@@ -81,13 +81,13 @@ static void setMotorSpeed(
   }
 }
 
-static int rampMotorSpeed(int currentSpeed, int targetSpeed) {
+static int rampMotorSpeed(int currentSpeed, int targetSpeed, int step) {
   // Limit every change toward the requested PWM, including partial-stick values.
   if (currentSpeed < targetSpeed) {
-    return min(currentSpeed + MOTOR_PWM_RAMP_STEP, targetSpeed);
+    return min(currentSpeed + step, targetSpeed);
   }
   if (currentSpeed > targetSpeed) {
-    return max(currentSpeed - MOTOR_PWM_RAMP_STEP, targetSpeed);
+    return max(currentSpeed - step, targetSpeed);
   }
   return currentSpeed;
 }
@@ -165,8 +165,10 @@ void updateMotors(void* parameters) {
       target = {};
       leftSpeed = rightSpeed = 0;
     }
-    leftSpeed = target.cutZero && !target.leftSpeed ? 0 : rampMotorSpeed(leftSpeed, target.leftSpeed);
-    rightSpeed = target.cutZero && !target.rightSpeed ? 0 : rampMotorSpeed(rightSpeed, target.rightSpeed);
+    // Manual driving ramps gently; short autonomous moves ask for a faster ramp.
+    const int step = target.rampStep > 0 ? target.rampStep : MOTOR_PWM_RAMP_STEP;
+    leftSpeed = target.cutZero && !target.leftSpeed ? 0 : rampMotorSpeed(leftSpeed, target.leftSpeed, step);
+    rightSpeed = target.cutZero && !target.rightSpeed ? 0 : rampMotorSpeed(rightSpeed, target.rightSpeed, step);
 
     setMotorSpeed(
         leftSpeed,

@@ -5,9 +5,10 @@ struct MotorCommand {
   int leftSpeed;
   int rightSpeed;
   bool cutZero;
+  int rampStep;  // PWM change per 10 ms toward the target; 0 uses the gentle default
 
-  MotorCommand(int left = 0, int right = 0, bool cut = false)
-      : leftSpeed(left), rightSpeed(right), cutZero(cut) {}
+  MotorCommand(int left = 0, int right = 0, bool cut = false, int ramp = 0)
+      : leftSpeed(left), rightSpeed(right), cutZero(cut), rampStep(ramp) {}
 };
 
 // Configure PWM and start the core-1 task that ramps toward queued requests.

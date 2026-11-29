@@ -141,6 +141,9 @@ class VisionDrive {
   // gets more.
   static constexpr int turnPwm = 200;
   static constexpr int drivePwm = 180;
+  // Manual driving ramps 3 per 10 ms, which takes 0.6 s to reach drive power: a
+  // 0.4 s timed turn never moved the robot. Autonomous moves reach power in ~0.15 s.
+  static constexpr int rampStep = 12;
 
   struct WheelProgress {
     int64_t origin = 0, target = 0, best = 0;
@@ -182,7 +185,7 @@ class VisionDrive {
   int turnMagnitude() const { return current.turn < 0 ? -current.turn : current.turn; }
 
   MotorCommand encoderPwm(int pwm) const {
-    return {left.done ? 0 : left.direction * pwm, right.done ? 0 : right.direction * pwm, true};
+    return {left.done ? 0 : left.direction * pwm, right.done ? 0 : right.direction * pwm, true, rampStep};
   }
 
   void startPhase(Phase next, uint32_t now, const EncoderSample& sample, MotorCommand& pwm) {
@@ -202,7 +205,7 @@ class VisionDrive {
                   rightSign, now);
       pwm = encoderPwm(speed);
     } else {
-      pwm = {leftSign * speed, rightSign * speed};
+      pwm = {leftSign * speed, rightSign * speed, false, rampStep};
     }
   }
 
