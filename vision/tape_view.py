@@ -7,7 +7,7 @@ from drawing import draw_text
 
 
 def render_tape(frame, route, proposal, cal, cfg, processing_ms, age_ms, debug, armed=False,
-                can_arm=False, side_panel=None, obstacle_px=None):
+                can_arm=False, side_panel=None, obstacle_px=None, servo_text=None):
     height, width = frame.shape[:2]
     overlay = frame.copy()
     if obstacle_px is not None and len(obstacle_px):
@@ -94,6 +94,8 @@ def render_tape(frame, route, proposal, cal, cfg, processing_ms, age_ms, debug, 
           and route.image_target is not None and proposal.reason != "stale_frame"
           and all(abs(x - width / 2) <= .06 * width for x, _ in route.points)):
         evidence = "CV intent: FORWARD (image only)"
+    if servo_text is not None:
+        movement = servo_text  # --servo drives the sides directly; the discrete plan is not executed
     draw_text(footer, evidence, (8, 42))
     draw_text(footer, movement, (8, 65), colour=(140, 230, 255))
     draw_text(footer, f"Processing {processing_ms:.1f} ms   |   local receipt age {age_ms:.1f} ms",

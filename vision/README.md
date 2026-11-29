@@ -76,6 +76,26 @@ With `--debug`, the right panel is the top-down map: green lines along the lane,
 .\vision\.venv\Scripts\python.exe vision\run.py --stream http://192.168.4.1/stream --method tape --tape-planner ground --calibration vision\camera_calibration.json --preview --debug
 ```
 
+### Continuous steering (`--servo`)
+
+`--servo` replaces the discrete Turn/Drive moves with side speeds recalculated every frame (`servo.py`). Each frame sends `VEL,<seq>,<session>,<left>,<right>` (signed PWM, positive forward) to the motor board, which needs the VEL firmware. The board stops by itself if no valid VEL arrives for 250 ms. It needs `--tape-planner ground`, `--stream` and `--calibration`, and it cannot be combined with `--actuate` or `--actuate-encoders`. Arming works as above: press **A** to arm and **S** to disarm, and also press **Share** to put the board in autonomous mode. The footer shows the commanded `L`/`R` PWM and the board state. The log and black box record both on every frame.
+
+```powershell
+.\vision\.venv\Scripts\python.exe vision\run.py --stream http://192.168.4.1/stream --method tape --tape-planner ground `
+  --calibration vision\camera_calibration.json --servo --preview --debug
+```
+
+* **Follow / approach**: Stanley steering. The steering angle is `k_heading * heading + atan(k_offset * e / (v + 0.1))`, where `e` is the lane centre's offset at the robot's front. The cross-track part is capped at 20°. The steering angle sets a curvature, and the curvature sets the left/right split. The inner side never drops below `--servo-min-pwm`. Above 25° the robot turns in place until it is back under 12°. Speed drops from `--servo-cruise-pwm` to the minimum over the last 0.4 m before the pivot. The robot stops 4 cm plus one latency of travel before the pivot.
+* **Corner / U-turn** (a U-turn is two corners): the robot turns in place at `--servo-turn-pwm` toward the open side. It follows the new lane's heading from frame to frame and stops `rate x latency + 3°` early, about 9°. Driving and steering then remove what is left. If no tape is in view, it keeps turning by dead reckoning for up to 2.5 s. Any single turn is limited to 4 s.
+* **Stops**: lost tape, an obstacle, a camera block, a stale frame (over 250 ms), a calibration mismatch, disarming or any planner stop sends zeros at once. Increases in speed are rate-limited to 600 PWM/s.
+
+Tuning, on the floor, with the black box running:
+1. Find the minimum PWM that still moves the robot with both sides equal. Set `--servo-min-pwm` a little above it.
+2. If the robot weaves on straights, lower `--servo-k-heading`. If it is slow to correct a heading error, raise it.
+3. If the robot drifts off the centre line, raise `--servo-k-offset`. If it snakes around the centre line, lower it.
+4. If corners overshoot, raise `--servo-latency-ms`. If they stop short, lower it. Also set `--servo-turn-rate-dps` to the measured turn-in-place rate.
+More constants (slow zone, timeouts, ramp, skid-steer track) are in `ServoSettings` in `servo.py`.
+
 ### Obstacles (`--obstacles`)
 
 Add `--obstacles` to the ground planner to detect obstacles with the camera and drive round them. Nothing is assumed about what they look like:

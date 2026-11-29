@@ -57,6 +57,22 @@ def parse_args() -> argparse.Namespace:
                            help="Enable timed ESP32 motion for live calibrated tape tracking")
     actuation.add_argument("--actuate-encoders", action="store_true",
                            help="Enable ESP32 motion using configured wheel encoders")
+    actuation.add_argument("--servo", action="store_true",
+                           help="Enable continuous ESP32 steering: side PWMs from every frame "
+                                "(needs --tape-planner ground, --stream and --calibration)")
+    servo = parser.add_argument_group("continuous steering (--servo); see README for tuning")
+    servo.add_argument("--servo-cruise-pwm", type=int, default=170, help="Straight-lane PWM (default: 170)")
+    servo.add_argument("--servo-min-pwm", type=int, default=130,
+                       help="Slowest PWM that still moves a side forward (default: 130, unmeasured)")
+    servo.add_argument("--servo-turn-pwm", type=int, default=255, help="Turn-in-place PWM (default: 255)")
+    servo.add_argument("--servo-turn-rate-dps", type=float, default=42.,
+                       help="Measured turn-in-place rate at --servo-turn-pwm (default: 42)")
+    servo.add_argument("--servo-latency-ms", type=float, default=150.,
+                       help="Capture-to-command latency used to stop early (default: 150)")
+    servo.add_argument("--servo-k-heading", type=float, default=1.0,
+                       help="Steering angle per unit heading error (default: 1.0)")
+    servo.add_argument("--servo-k-offset", type=float, default=1.5,
+                       help="Stanley cross-track gain, 1/s (default: 1.5)")
     tape.add_argument("--lookahead-m", type=float, default=StepLimits.lookahead_m)
     tape.add_argument("--max-step-m", type=float,
                       help="Maximum tape step in metres (default: 0.65 in dry run, 0.30 with actuation)")
@@ -116,7 +132,8 @@ def parse_args() -> argparse.Namespace:
         if args.depth or args.show_floor_sample:
             parser.error("--depth and --show-floor-sample are incompatible with --method tape")
         if args.max_step_m is None:
-            args.max_step_m = .30 if args.actuate is not None or args.actuate_encoders else StepLimits.max_step_m
+            args.max_step_m = (.30 if args.actuate is not None or args.actuate_encoders or args.servo
+                               else StepLimits.max_step_m)
         try:
             args.tape_settings = TapeSettings(tuple(args.tape_hsv_low), tuple(args.tape_hsv_high),
                                              args.roi_top, args.tape_near_y, args.min_area,
@@ -151,9 +168,22 @@ def parse_args() -> argparse.Namespace:
         parser.error("--record-raw requires --method tape and --stream")
     if args.stream_timeout_ms <= 0 or args.max_frame_age_ms <= 0:
         parser.error("Stream timeout and maximum frame age must be positive")
-    if args.actuate is not None or args.actuate_encoders:
+    if args.actuate is not None or args.actuate_encoders or args.servo:
         if args.method != "tape" or not args.stream or not args.calibration:
             parser.error("Actuation requires --method tape, --stream and --calibration")
+    args.servo_settings = None
+    if args.servo:
+        if args.tape_planner != "ground":
+            parser.error("--servo needs --tape-planner ground")
+        from servo import ServoSettings
+        try:
+            args.servo_settings = ServoSettings(
+                cruise_pwm=args.servo_cruise_pwm, min_drive_pwm=args.servo_min_pwm,
+                turn_pwm=args.servo_turn_pwm, turn_rate_dps=args.servo_turn_rate_dps,
+                latency_s=args.servo_latency_ms / 1000, k_heading=args.servo_k_heading,
+                k_offset=args.servo_k_offset)
+        except ValueError as exc:
+            parser.error(str(exc))
     if args.actuate is not None and not all(math.isfinite(value) and value > 0 for value in args.actuate):
         parser.error("--actuate needs positive, finite timing scales")
     if not (0 <= args.corridor_far <= args.corridor_near <= .6 and 0 <= args.corridor_buffer <= .1):
