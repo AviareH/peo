@@ -51,6 +51,10 @@ class GroundSettings:
     # copy. Recorded runs: 236+ when clear, under ~105 with a finger over it.
     min_sharpness: float = 150.
     min_evidence_m: float = .30    # total tape length needed to choose a heading
+    # Widest patch kept as tape, in metres at its distance. Tape is 4.8 cm; seen along
+    # its length or blurred it looks a little wider. Glare from ceiling lights is a
+    # broad blob and is dropped.
+    max_tape_thickness_m: float = .12
 
     def __post_init__(self):
         if not (0 < self.tape_width_m < self.lane_width_m and 0 < self.resolution_m <= .05
@@ -129,6 +133,20 @@ class Projector:
             self._horizon = (w * ref > 0)
         return self._horizon
 
+    def tape_px(self, shape):
+        """Image width in pixels of a strip of tape lying across the view, per image row."""
+        if getattr(self, "_tape_px", None) is None or self._tape_px[0] != shape:
+            h, w = shape[:2]
+            rows = np.arange(h, dtype=float)
+            a = np.column_stack((np.full(h, w / 2 - 20), rows, np.ones(h))) @ self.cal.matrix.T
+            b = np.column_stack((np.full(h, w / 2 + 20), rows, np.ones(h))) @ self.cal.matrix.T
+            with np.errstate(divide="ignore", invalid="ignore"):
+                metres = np.linalg.norm(a[:, :2] / a[:, 2:] - b[:, :2] / b[:, 2:], axis=1) / 40
+                px = self.cfg.tape_width_m / metres
+            px = np.where(np.isfinite(px) & (px > 0), px, 1.)
+            self._tape_px = (shape, px)
+        return self._tape_px[1]
+
     def birdseye(self, mask):
         floor = np.where(self.floor_mask(mask.shape), mask, 0).astype(np.uint8)
         return cv2.warpPerspective(floor, self.image_to_map, self.size, flags=cv2.INTER_NEAREST,
@@ -164,6 +182,37 @@ def tape_mask(frame, tape: TapeSettings):
     raw[:top] = 0
     # Drop isolated specks; tape strips are several pixels wide.
     return cv2.morphologyEx(raw, cv2.MORPH_OPEN, np.ones((3, 3), np.uint8))
+
+
+def drop_thick_blobs(mask, tape_px, cfg: GroundSettings):
+    """Remove image patches far wider than tape at their distance.
+
+    Glare from ceiling lights on a shiny floor can look bluish and pass the
+    tape colour test. In the top-down map it becomes long fake lines pointing
+    away from the camera (a run on 2026-11-29 turned back and forth at a
+    corner because of one). In the image it is a broad blob, while 48 mm tape
+    is only `tape_px[row]` pixels wide at each row, so anything whose widest
+    inscribed circle is much larger than that is not tape.
+    """
+    if not mask.any():
+        return mask
+    radius = cv2.distanceTransform((mask > 0).astype(np.uint8), cv2.DIST_L2, 3)
+    limit = cfg.max_tape_thickness_m / cfg.tape_width_m * tape_px[:, None] / 2
+    core = radius > np.maximum(limit, 3)
+    if not core.any():
+        return mask
+    # Remove the thick part and its rim, but keep thin tape that happens to touch it.
+    out = mask.copy()
+    count, labels, stats, _ = cv2.connectedComponentsWithStats(core.astype(np.uint8))
+    for i in range(1, count):
+        reach = int(np.ceil(radius[labels == i].max())) + 2
+        x, y, w, h = stats[i, :4]
+        x0, y0 = max(0, x - reach), max(0, y - reach)
+        x1, y1 = min(mask.shape[1], x + w + reach), min(mask.shape[0], y + h + reach)
+        blob = (labels[y0:y1, x0:x1] == i).astype(np.uint8)
+        grown = cv2.dilate(blob, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * reach + 1, 2 * reach + 1)))
+        out[y0:y1, x0:x1][grown > 0] = 0
+    return out
 
 
 def extract_segments(bev, projector: Projector, cfg: GroundSettings):
@@ -321,6 +370,7 @@ class GroundPlanner:
             return GroundRoute("calibration_required", mask, mode="lost", reason="calibration_required")
         if self._projector is None or self._cal_id != id(cal):
             self._projector, self._cal_id = Projector(cal, self.cfg), id(cal)
+        mask = drop_thick_blobs(mask, self._projector.tape_px(mask.shape), self.cfg)
         bev = self._projector.birdseye(mask)
         segments = extract_segments(bev, self._projector, self.cfg)
         route = GroundRoute("tracked", mask, bev, segments)
