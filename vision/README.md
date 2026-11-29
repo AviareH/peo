@@ -42,6 +42,35 @@ For the ESP32, connect as described above and run
 
 Omit `--preview` for headless processing. Q or Esc ends preview, and Space pauses recorded footage. Live tape preview continues consuming the newest frame. Without a matching calibration, the overlay shows **CALIBRATION REQUIRED**. A reliable pair still has an image target one third of the way along the sampled corridor. All proposals in this state have an empty action list.
 
+Add `--record-raw` to a live tape run to also save the unprocessed camera frames as `vision/footage/esp32_<time>_raw.avi` (change the folder with `--record-dir`). Replay it later with `vision/run.py vision/footage/<file>_raw.avi --method tape --calibration vision/camera_calibration.json --preview --debug` to see exactly what tape mode decided at each frame. Recordings are not committed.
+
+### Black box for autonomous runs
+
+Every live tape run with `--actuate-encoders` or `--actuate` records a black box in `vision/outputs/blackbox/esp32_<time>_blackbox.jsonl`. Add `--blackbox` to record one during a dry run too. On one shared clock it logs what vision decided each frame (reason, turn, drive, armed), every packet sent to the ESP32 and every reply (move number, requested turn/drive, RUNNING/DONE/STOPPED/FAULT), and both encoder counts from `http://192.168.4.1:81/encoders` 20 times a second. The run's detections log names its black box file.
+
+Turn a recording into a report (written next to it as `.html`; with no file it uses the newest):
+
+```powershell
+.\vision\.venv\Scripts\python.exe vision\blackbox_view.py
+.\vision\.venv\Scripts\python.exe vision\blackbox_view.py vision\outputs\blackbox\esp32_..._blackbox.jsonl --counts-per-metre 15900 --track-mm 210
+```
+
+The report has a row per move: what was requested, the result, how long it took, each wheel's measured travel, the measured distance or encoder-implied turn and its error, how far the robot coasted after the board said it was done, veer on drives, and the camera frame and reason that triggered it. A timeline plots both wheels with each move shaded; hover a band for details. Warnings at the top flag an unreachable encoder page or sensors that were not ready. Travel is counted until the robot settles (up to 1 s) or the next move starts; tape mode starts the next move as soon as the board is done and a fresh frame arrives, so some coasting can overlap the next move. Pass the counts per metre and track width that match the flashed firmware.
+
+### Top-down planner for corners (`--tape-planner ground`)
+
+The default image planner needs both strips to reach the bottom of the picture, so it loses the lane near corners, where the low camera often sees one side line, the line crossing in front, or only the bend. `--tape-planner ground` uses the camera calibration to project the tape onto the floor, finds straight tape segments in metres and uses the course layout (90 cm lane, square 90° corners):
+
+* **follow**: aim at the lane centre 0.8 m ahead. With one side line visible, the centre is 45 cm in from it.
+* **approach**: a line crossing the lane ahead is a corner. The open side is where a side line stops short or the next corner's line starts; the side whose line runs into the crossing is closed. Evidence is accumulated over frames. The robot drives to the pivot, half a lane before the crossing line.
+* **turn**: at the pivot it turns in place, up to `--max-turn-deg` per move, until the new lane is straight ahead, then follows again. If the direction is unclear near the pivot it stops (`corner_direction_unknown`).
+
+With `--debug`, the right panel is the top-down map: green lines along the lane, magenta crossing lines, the yellow lane centre, an orange pivot marker and the planned move. Calibration is required.
+
+```powershell
+.\vision\.venv\Scripts\python.exe vision\run.py --stream http://192.168.4.1/stream --method tape --tape-planner ground --calibration vision\camera_calibration.json --preview --debug
+```
+
 ### Tune detection on recordings
 
 1. Record the actual tape, floor, shadows and lighting with the intended camera settings. Start with `--tape-hsv-low 88 38 40 --tape-hsv-high 140 255 255`. OpenCV hue spans 0–179 and saturation/value span 0–255. The lower saturation and value limits help retain washed-out blue tape under glare; adjust hue and lower limits while watching which background pixels enter the mask.
@@ -51,13 +80,37 @@ Omit `--preview` for headless processing. Q or Esc ends preview, and Space pause
 5. When only one strip is visible, the preview records which side it is on. With valid calibration, the first such frame proposes a 0.10 m straight probe; if the same boundary is still missing on the next frame, it proposes a 15° in-place turn toward that missing side. Tracking both strips resets recovery. Invalid calibration or no visible strip remains STOP.
 6. Inspect the JSONL evidence. Extent is the fraction of ROI height covered by the traced centreline. Continuity is the fraction of sampled crossings with original blue pixels at both ends. Near support is the fraction of near-field rows showing both strips. Tracking requires at least 85% continuity and 15% near support. Their product with extent is a heuristic quality score. Single-line recovery carries state across frames; other detections remain frame-specific.
 
+### Live HSV tuner and synthetic benchmark
+
+`tape_tune.py` shows the camera, the detected corridor and the mask side by side with sliders for the HSV range, `--roi-top` and `--tape-near-y`. Click the tape to centre the hue range on it. It never sends motion. Q prints the matching flags.
+
+```powershell
+.\vision\.venv\Scripts\python.exe vision/tape_tune.py --stream http://192.168.4.1/stream
+```
+
+`tape_benchmark.py` renders the course's 90 cm corridor (48 mm tape, straights and square 90° corners) through the camera calibration, adds noise, shadows, glare, colour cast and JPEG, and reports how often the pair is tracked, how often a move is proposed, whether each move ends safely inside the lane and the centreline error in millimetres. Use it to compare a change before and after. It is synthetic and does not model lens distortion; confirm on real footage.
+
+```powershell
+.\vision\.venv\Scripts\python.exe vision/tape_benchmark.py --calibration-margin 1
+```
+
+Before thresholding, a median filter (`TapeSettings.denoise`, 7 px at 640 wide) removes JPEG/sensor speckle that otherwise roughens the strip edges into false forks. Faint far-tape recovery still uses unfiltered pixels.
+
 ### Calibrate the mounted camera
+
+**Guided helper:** put four crosses on the floor, measure each from the turn centre, then run the command below. Click the crosses in the order shown (far left, far right, near right, near left), type the measurements, and it validates and saves `camera_calibration.json` (the old file is kept as a `.bak`). It then shows a 10 cm floor grid and the floor position under the mouse so you can check against a tape measure. Add `--verify` to check an existing file. It never sends motion.
+
+```powershell
+.\vision\.venv\Scripts\python.exe vision/calibrate.py --stream http://192.168.4.1/stream
+```
+
+The manual steps below explain what the helper fills in.
 
 Start with [`camera_calibration.json`](camera_calibration.json). It is prefilled for the ESP32's VGA stream at 640 × 480 with `--rotate 0` and the default `--max-width 960`. If you change those settings, copy the `[width, height]` pairs from `source_size` and `processed_size` in a tape run's frame record, and set `rotate` to match the run.
 
-1. Lock the camera mount. Put four marks on a level floor, around the patch where both tape edges should be tracked. For each list, fill the rows in this order: far left, far right, near right, near left as seen by the robot.
+1. Lock the camera mount. Put four marks on a level floor, around the patch where both tape edges should be tracked. **Put the marks on or just outside the two tape strips** (about ±0.47 m left/right on the 90 cm course) at a near and a far distance. Planning only uses cross-sections where *both* inside edges lie in this patch, so a patch narrower than the lane never produces a move. `--calibration-margin .5` trusts the fitted projection 50% beyond the measured patch as a stop-gap; check projected points against a tape measure first. For each list, fill the rows in this order: far left, far right, near right, near left as seen by the robot.
 2. In `valid_image_quad_px`, enter each mark's `[x, y]` pixel in the prepared camera frame. The top-left pixel is `[0, 0]`. At the default VGA resolution, the left panel of the saved `--debug` video frame shows the prepared image at its original pixel scale.
-3. In `ground_quad_left_forward_m`, enter the corresponding `[left_m, forward_m]` from the point on the floor under the robot's turn centre. Left is positive, right is negative, and forward is positive. Leave `camera_offset_left_forward_m` at `[0, 0]` when using this origin.
+3. In `ground_quad_left_forward_m`, enter the corresponding `[left_m, forward_m]` (left first; the loader rejects a file whose far rows are not further forward or whose left rows are not more positive, which catches swapped values) from the point on the floor under the robot's turn centre. Left is positive, right is negative, and forward is positive. Leave `camera_offset_left_forward_m` at `[0, 0]` when using this origin.
 4. Run tape mode with `--calibration vision/camera_calibration.json` in dry-run. The runner fits the projection from the four pairs. Check the projected position against a separately measured point before using it to drive.
 
 Existing version 1 files can also supply a fitted matrix in `image_to_ground_m`. **The following JSON is synthetic replay/test geometry only. Hardware requires its own measurements.**
@@ -81,7 +134,7 @@ Existing version 1 files can also supply a fitted matrix in `image_to_ground_m`.
 
 ### Read a movement proposal
 
-For each cross-section, both inside edges must lie in the measured patch. The planner projects the two edges into metres and averages their ground positions. Starting at the first supported midpoint, the planner walks up to `--lookahead-m .20` along the ground route. It stops at the first exit, visible endpoint or intersection with the `--max-step-m` radius. The default radius is 0.65 m in dry run and 0.30 m with actuation. The ESP32 accepts encoder drive commands up to 300 mm. When there is enough measured approach left for a separate step, the first target stays on that approach. A fresh frame can choose a turning target once the bend is closer. Targets must lie ahead of the turn centre. An unreachable first point, turn over `--max-turn-deg 40`, or drive under `--min-step-m .03` yields STOP.
+For each cross-section, both inside edges must lie in the measured patch. The planner projects the two edges into metres and averages their ground positions. Starting at the first supported midpoint, the planner walks up to `--lookahead-m .20` along the ground route. It stops at the first exit, visible endpoint or intersection with the `--max-step-m` radius. The default radius is 0.65 m in dry run and 0.30 m with actuation. The ESP32 accepts encoder drive commands up to 300 mm. When there is enough measured approach left for a separate step, the first target stays on that approach. A fresh frame can choose a turning target once the bend is closer. Targets must lie ahead of the turn centre. The camera cannot see the floor just in front of the robot, so the first measured midpoint is often further than one move. When it is beyond `--max-step-m` but within `--max-reach-m` (default 1.5 m), the planner keeps the aim direction toward the lookahead point and shortens the drive to `--max-step-m`; the next frame re-plans from closer in. Before planning, the ground centreline is smoothed with a `--smooth-window 5` moving average (separately on each side of a detected corner, and only for densely sampled traces) to remove pixel quantisation jitter. A first point beyond `--max-reach-m`, a turn over `--max-turn-deg 40`, or a drive under `--min-step-m .03` yields STOP.
 
 For target `[left, forward]`, the ordered actions are **TURN** by `atan2(left, forward)` radians (positive left), then **DRIVE** by `hypot(left, forward)` metres. The drive uses the straight line from the robot to the target. Inside `--steering-deadband-deg 2` the proposed turn is zero, accepting a small lateral error. Validate these starting distances and angles against the camera visibility and how far the robot actually moves. A straight drive that crosses either measured tape edge produces STOP. Obstacle and chassis clearance still require separate checks.
 

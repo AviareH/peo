@@ -454,13 +454,59 @@ class MetricTests(unittest.TestCase):
         for points, cfg, error in [
             ([(20, 119), (20, 43)], self.limits, "turn_exceeds_limit"),
             ([(79, 119), (79, 117)], replace(self.limits, min_step_m=.1), "step_too_short"),
-            ([(80, 55), (80, 43)], replace(self.limits, max_step_m=.30), "beyond_step_limit"),
+            ([(80, 55), (80, 43)], replace(self.limits, max_step_m=.05, max_reach_m=.2),
+             "beyond_step_limit"),
             ([(80, 15), (80, 10)], self.limits, "outside_calibrated_region"),
             ([(80, 119), (np.nan, 50)], self.limits, "non_finite")]:
             with self.subTest(error=error), self.assertRaisesRegex(ValueError, error):
                 plan_step(points, self.cal, cfg)
         with self.assertRaisesRegex(ValueError, "behind_robot"):
             plan_step([(80, 119), (80, 80)], replace(self.cal, offset=np.array([0, -.2])), limits)
+
+    def test_far_corridor_gets_a_shortened_step_toward_the_aim_point(self):
+        # The first measured midpoint is beyond one move: aim at the lookahead
+        # point but only drive max_step_m along that bearing.
+        limits = replace(self.limits, max_step_m=.10)
+        step = plan_step([(70, 80), (70, 43)], self.cal, limits)
+        self.assertAlmostEqual(step.distance_m, .10)
+        aim = plan_step([(70, 80), (70, 43)], self.cal, replace(self.limits, max_step_m=.65))
+        self.assertAlmostEqual(step.angle_rad, aim.angle_rad)
+        self.assertGreater(step.angle_rad, 0)
+        self.assertIsNotNone(step.target_px)
+
+    def test_dense_centreline_is_smoothed_against_pixel_jitter(self):
+        # A straight centred lane (target left = 0) traced with +-1 px edge noise.
+        ys = np.arange(119, 44, -3)
+        errors = {1: [], 5: []}
+        for seed in range(40):
+            rng = np.random.default_rng(seed)
+            left = [(60 + int(j), y) for j, y in zip(rng.integers(-1, 2, len(ys)), ys)]
+            right = [(100 + int(j), y) for j, y in zip(rng.integers(-1, 2, len(ys)), ys)]
+            for window in errors:
+                step = plan_between_edges(left, right, self.cal,
+                                          replace(self.limits, smooth_window=window))
+                errors[window].append(abs(step.target_m[0]))
+        self.assertLess(np.mean(errors[5]), .8 * np.mean(errors[1]))
+
+    def test_swapped_left_forward_ground_quad_is_rejected(self):
+        data = json.loads((Path(__file__).parent / "camera_calibration.json").read_text())
+        data["source_size"] = data["processed_size"] = [640, 480]
+        self.path.write_text(json.dumps(data))
+        Calibration.load(self.path)
+        data["ground_quad_left_forward_m"] = [p[::-1] for p in data["ground_quad_left_forward_m"]]
+        self.path.write_text(json.dumps(data))
+        with self.assertRaisesRegex(ValueError, "swapped"):
+            Calibration.load(self.path)
+
+    def test_calibration_margin_widens_the_trusted_region_only_on_request(self):
+        self.assertIs(self.cal.expanded(0), self.cal)
+        wide = self.cal.expanded(.5)
+        self.assertFalse(self.cal.contains((80, 30)))
+        self.assertTrue(wide.contains((80, 35)))
+        np.testing.assert_array_equal(wide.matrix, self.cal.matrix)
+        for margin in (-.1, 3, float("nan")):
+            with self.subTest(margin=margin), self.assertRaises(ValueError):
+                self.cal.expanded(margin)
 
     def test_calibrated_run_ends_at_first_exit(self):
         points = [(80, 119), (80, 110), (80, 25), (80, 80)]
@@ -627,6 +673,40 @@ class RunnerTests(unittest.TestCase):
                 self.assertTrue(output.read()[0])
             finally:
                 output.release()
+
+    def test_record_raw_saves_unprocessed_frames_that_replay_through_tape_mode(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        path = Path(directory.name)
+        argv = ["run", "--method", "tape", "--stream", "http://camera/stream", "--output-dir",
+                str(path / "out"), "--record-raw", "--record-dir", str(path / "footage"),
+                "--max-frames", "3"]
+        with patch.object(sys, "argv", argv):
+            args = parse_args()
+        frame = lane((80, 119), (80, 43))
+        source = MagicMock(received_at=10., frame_id=3, error="", drive_mode="MANUAL",
+                           get=MagicMock(return_value=0.))
+        source.read.return_value = (True, frame)
+        with (patch("tape_run.LiveCapture", return_value=source),
+              patch("tape_run.time.monotonic", MagicMock(return_value=10.01))):
+            run_tape(args, args.stream, MockProposalSink(MagicMock(return_value=10.01)))
+        recordings = list((path / "footage").glob("esp32_*_raw.avi"))
+        self.assertEqual(len(recordings), 1)
+        capture = cv2.VideoCapture(str(recordings[0]))
+        frames = []
+        while (result := capture.read())[0]:
+            frames.append(result[1])
+        capture.release()
+        self.assertEqual(len(frames), 3)
+        self.assertEqual(frames[0].shape, frame.shape)
+        self.assertEqual(detect_tape(frames[0], TapeSettings()).status,
+                         detect_tape(frame, TapeSettings()).status)
+        records = [json.loads(s) for s in next((path / "out").glob("*.jsonl")).read_text().splitlines()]
+        self.assertEqual(records[1]["type"], "raw_recording")
+
+        with patch.object(sys, "argv", ["run", "--method", "tape", "--record-raw"]), \
+                self.assertRaises(SystemExit):
+            parse_args()  # recording needs a live stream
 
     def run_live(self, mode):
         directory = tempfile.TemporaryDirectory()

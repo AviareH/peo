@@ -30,6 +30,19 @@ def parse_args() -> argparse.Namespace:
                       help="Minimum visible space between strips, fraction of image width")
     tape.add_argument("--tape-gap-px", type=int, choices=[0, 2, 4, 6, 8], default=TapeSettings.gap_px)
     tape.add_argument("--calibration", type=Path, help="Tape image-to-ground calibration JSON")
+    tape.add_argument("--tape-planner", choices=["image", "ground"], default="image",
+                      help="image: original two-line image tracker. ground: top-down planner for the "
+                           "90 cm square-cornered course; handles single lines and corners (needs --calibration)")
+    tape.add_argument("--blackbox", action="store_true",
+                      help="Record vision commands, ESP32 replies and encoder counts for a live run "
+                           "(always on with --actuate/--actuate-encoders)")
+    tape.add_argument("--record-raw", action="store_true",
+                      help="Also save the unprocessed live camera frames as an AVI for later replay")
+    tape.add_argument("--record-dir", type=Path, default=Path(__file__).parent / "footage",
+                      help="Folder for --record-raw files (default: vision/footage)")
+    tape.add_argument("--calibration-margin", type=float, default=0.,
+                      help="Also trust the floor projection this fraction beyond the measured "
+                           "calibration quad, e.g. .5 (default: 0, measured patch only)")
     actuation = tape.add_mutually_exclusive_group()
     actuation.add_argument("--actuate", nargs=2, type=float, metavar=("TURN_MS_PER_RAD", "DRIVE_MS_PER_M"),
                            help="Enable timed ESP32 motion for live calibrated tape tracking")
@@ -41,6 +54,11 @@ def parse_args() -> argparse.Namespace:
     tape.add_argument("--min-step-m", type=float, default=StepLimits.min_step_m)
     tape.add_argument("--max-turn-deg", type=float, default=math.degrees(StepLimits.max_turn_rad))
     tape.add_argument("--steering-deadband-deg", type=float, default=math.degrees(StepLimits.deadband_rad))
+    tape.add_argument("--max-reach-m", type=float, default=StepLimits.max_reach_m,
+                      help="Furthest first visible corridor point to aim at with a step shortened to "
+                           "--max-step-m (default: 1.5)")
+    tape.add_argument("--smooth-window", type=int, default=StepLimits.smooth_window,
+                      help="Ground centreline moving-average window in samples; 1 disables (default: 5)")
     parser.add_argument("--model", choices=["b0", "b2"], default="b0",
                         help="Pretrained SegFormer size for semantic mode (default: b0)")
     parser.add_argument("--device", choices=["auto", "cpu", "cuda", "mps"], default="auto")
@@ -97,7 +115,8 @@ def parse_args() -> argparse.Namespace:
                                              args.tape_min_lane_width)
             args.step_limits = StepLimits(args.lookahead_m, args.max_step_m, args.min_step_m,
                                          math.radians(args.max_turn_deg),
-                                         math.radians(args.steering_deadband_deg))
+                                         math.radians(args.steering_deadband_deg),
+                                         max(args.max_reach_m, args.max_step_m), args.smooth_window)
         except ValueError as exc:
             parser.error(str(exc))
     if args.stream:
@@ -107,6 +126,8 @@ def parse_args() -> argparse.Namespace:
             parser.error("--stream must be an HTTP(S) URL")
         if args.video or args.start_seconds:
             parser.error("--stream cannot be combined with a video file or --start-seconds")
+    if args.record_raw and (args.method != "tape" or not args.stream):
+        parser.error("--record-raw requires --method tape and --stream")
     if args.stream_timeout_ms <= 0 or args.max_frame_age_ms <= 0:
         parser.error("Stream timeout and maximum frame age must be positive")
     if args.actuate is not None or args.actuate_encoders:

@@ -17,6 +17,11 @@ class TapeSettings:
     max_width: float = .20
     gap_px: int = 4
     min_lane_width: float = .08  # inner-edge separation / prepared image width
+    # Median filter before colour thresholding, as a fraction of image width
+    # (0 disables; .012 is 7 px at 640 wide). The ESP32's JPEG and sensor
+    # noise otherwise leave burrs on the strip edges that the fork/split
+    # checks read as branching tape. Faint far-tape recovery stays unfiltered.
+    denoise: float = .012
 
     def __post_init__(self):
         if not (len(self.hsv_low) == len(self.hsv_high) == 3 and
@@ -25,7 +30,8 @@ class TapeSettings:
             raise ValueError("Invalid OpenCV HSV range (H 0..179, S/V 0..255)")
         if not (0 <= self.roi_top < self.near_y < 1 and 0 < self.min_area < 1
                 and 0 < self.min_extent <= 1 and 0 < self.max_width < 1
-                and 0 < self.min_lane_width < 1 and 0 <= self.gap_px <= 8):
+                and 0 < self.min_lane_width < 1 and 0 <= self.gap_px <= 8
+                and 0 <= self.denoise <= .03):
             raise ValueError("Invalid tape ROI, near field, area, extent, width or gap")
 
 
@@ -445,6 +451,10 @@ def detect_tape(frame: np.ndarray, cfg: TapeSettings) -> TapeRoute:
     top, near = int(cfg.roi_top * height), int(cfg.near_y * height)
     hsv = cv2.cvtColor(frame[top:], cv2.COLOR_BGR2HSV)
     raw, weak = _color_masks(hsv, cfg)
+    size = int(cfg.denoise * width) | 1  # 7 px at 640, 3 at 320, off at 160
+    if size >= 3:
+        filtered = cv2.cvtColor(cv2.medianBlur(frame[top:], size), cv2.COLOR_BGR2HSV)
+        raw = _color_masks(filtered, cfg)[0]
     # A thin strip can have only one pixel across it. Require neighbors
     # without eroding away a line or displacing its inside edge.
     support = cv2.boxFilter((raw != 0).astype(np.uint8), -1, (3, 3), normalize=False,

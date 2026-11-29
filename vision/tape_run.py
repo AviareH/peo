@@ -18,6 +18,8 @@ from tape import detect_tape
 from tape_geometry import Calibration
 from tape_proposal import MockProposalSink, Proposal, SingleLineRecovery, propose
 from tape_view import render_tape
+from blackbox import action_summary
+from tape_ground import GroundPlanner, render_birdseye, to_proposal, to_tape_route
 from video_io import PREVIEW_TITLE, open_preview, output_paths, prepare, preview_key, start_capture
 
 
@@ -38,17 +40,32 @@ def run_tape(args, source, sink=None):
     log = None
     count = 0
     recovery = SingleLineRecovery()
+    ground = GroundPlanner() if args.tape_planner == "ground" else None
+    raw_writer = raw_path = None
+    recorded = 0
     with ExitStack() as resources:
+        blackbox = None
+        if live and (actuate or args.blackbox):
+            from blackbox import BlackBox
+            stamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
+            blackbox = BlackBox(args.output_dir / "blackbox" / f"esp32_{stamp}_blackbox.jsonl",
+                                urlsplit(source).hostname)
+            # Registered first so it closes last, after the final STOP is sent and logged.
+            resources.callback(blackbox.close)
+            blackbox.record("note", event="start", actuation=actuate, encoders=bool(args.actuate_encoders),
+                            planner=args.tape_planner, step_limits=asdict(args.step_limits))
+            print(f"Black box: {blackbox.path}")
         if actuate:
             from esp32_drive import Esp32DriveSink
-            sink = Esp32DriveSink(urlsplit(source).hostname, *(args.actuate or ()))
+            sink = Esp32DriveSink(urlsplit(source).hostname, *(args.actuate or ()),
+                                  recorder=blackbox.record if blackbox else None)
             resources.callback(sink.close)
         elif sink is None:
             sink = MockProposalSink()
         try:
             if args.calibration:
                 try:
-                    cal = Calibration.load(args.calibration)
+                    cal = Calibration.load(args.calibration).expanded(args.calibration_margin)
                     calibration = "loaded"
                 except ValueError as exc:
                     calibration, detail = "invalid", str(exc)
@@ -64,17 +81,40 @@ def run_tape(args, source, sink=None):
                          motion_authorized=armed, tape_settings=asdict(args.tape_settings),
                          step_limits=asdict(args.step_limits), max_frame_age_ms=args.max_frame_age_ms,
                          calibration_file=str(args.calibration) if args.calibration else None,
+                         calibration_margin=args.calibration_margin,
                          expected_geometry=dict(source_size=cal.source_size, processed_size=cal.processed_size,
                                                 rotate=cal.rotate) if cal else None,
                          calibration_error=detail, rotate=args.rotate, max_width=args.max_width,
-                         debug=args.debug, start_seconds=args.start_seconds)
+                         debug=args.debug, start_seconds=args.start_seconds,
+                         tape_planner=args.tape_planner,
+                         blackbox_file=str(blackbox.path) if blackbox else None)
             reason = "source_failure"
             capture = (LiveCapture(source, args.stream_timeout_ms, args.max_frame_age_ms)
                        if live else cv2.VideoCapture(str(source)))
             resources.callback(capture.release)
             fps, raw = start_capture(capture, args.start_seconds, live=live, auto_orientation=False)
             writer = None
+            if args.record_raw:
+                # Unprocessed camera frames (before rotate/resize), so the file
+                # replays through tape mode exactly like the live stream.
+                args.record_dir.mkdir(parents=True, exist_ok=True)
+                raw_path = args.record_dir / f"{name.stem}_raw.avi"
+                if raw_path.exists():
+                    raise ValueError(f"Raw recording already exists: {raw_path}")
+                raw_size = raw.shape[1::-1]
+                raw_writer = cv2.VideoWriter(str(raw_path), cv2.VideoWriter_fourcc(*"MJPG"),
+                                             fps, raw_size)
+                resources.callback(raw_writer.release)
+                if not raw_writer.isOpened():
+                    raise ValueError("Cannot create raw recording")
+                write_record(log, type="raw_recording", path=str(raw_path), nominal_fps=fps)
+                print(f"Recording raw camera frames to {raw_path}")
             while True:
+                if raw_writer is not None:
+                    if raw.shape[1::-1] != raw_size:
+                        raise ValueError("Camera image size changed during raw recording")
+                    raw_writer.write(raw)
+                    recorded += 1
                 received = capture.received_at if live else time.monotonic()
                 frame_id = capture.frame_id if live else count
                 reason = "processing_failure"
@@ -86,13 +126,21 @@ def run_tape(args, source, sink=None):
                     calibration = "valid" if cal.matches(source_size, size, args.rotate) else "incompatible"
                 base = Proposal(f"{run_id}:{frame_id}", frame_id, received,
                                 received + args.max_frame_age_ms / 1000, calibration)
-                route = None
-                if base.fresh_at(time.monotonic()):
+                route = ground_route = None
+                if base.fresh_at(time.monotonic()) and ground is not None:
+                    ground_route = ground.update(frame, cal if calibration == "valid" else None,
+                                                 args.tape_settings, args.step_limits)
+                    candidate = to_proposal(base, ground_route, ground._projector)
+                    route = to_tape_route(ground_route, ground._projector)
+                elif base.fresh_at(time.monotonic()):
                     route = detect_tape(frame, args.tape_settings)
                     candidate = propose(base, route, cal, args.step_limits)
                     candidate = recovery.apply(candidate, route)
                 else:
                     candidate = base.stop("stale_frame")
+                side_panel = None
+                if args.debug and ground_route is not None and ground._projector is not None:
+                    side_panel = render_birdseye(ground_route, ground._projector, args.step_limits)
                 now = time.monotonic()
                 processing_ms = (time.perf_counter() - started) * 1000
                 if not candidate.fresh_at(now):
@@ -100,7 +148,7 @@ def run_tape(args, source, sink=None):
                 drive_mode = capture.drive_mode if live else None
                 overlay = render_tape(frame, route, candidate, cal, args.tape_settings,
                                       processing_ms, (now-received)*1000, args.debug, armed,
-                                      actuate and args.preview)
+                                      actuate and args.preview, side_panel)
                 if writer is None:
                     output_size = overlay.shape[1::-1]
                     writer = cv2.VideoWriter(str(video_path), cv2.VideoWriter_fourcc(*"mp4v"),
@@ -136,10 +184,17 @@ def run_tape(args, source, sink=None):
                 else:
                     published = sink.publish(candidate)
                 age_ms = (time.monotonic()-received)*1000
+                if blackbox is not None:
+                    blackbox.record("frame", frame=frame_id, received=round(received, 4), armed=armed,
+                                    drive_mode=drive_mode, status=published.status, reason=published.reason,
+                                    detection=published.detection, **action_summary(published.actions),
+                                    target_m=published.target_left_forward_m,
+                                    ground_mode=ground_route.mode if ground_route is not None else None)
                 stop_changed = not published.actions and published != candidate
                 if stop_changed or armed != was_armed:
                     overlay = render_tape(frame, route, published, cal, args.tape_settings,
-                                          processing_ms, age_ms, args.debug, armed, actuate and args.preview)
+                                          processing_ms, age_ms, args.debug, armed, actuate and args.preview,
+                                          side_panel)
                     if live:
                         draw_drive_mode(overlay, drive_mode)
                     if args.preview:
@@ -162,6 +217,12 @@ def run_tape(args, source, sink=None):
                              left_edge_px=route.left_edge if route else (),
                              right_edge_px=route.right_edge if route else (),
                              image_target_px=route.image_target if route else None,
+                             ground=None if ground_route is None else dict(
+                                 mode=ground_route.mode, heading_deg=None if ground_route.heading is None
+                                 else round(math.degrees(ground_route.heading), 2),
+                                 centre_m=ground_route.centre, crossing_ahead_m=ground_route.cross_ahead,
+                                 turn_dir=ground_route.turn_dir,
+                                 segments_m=[(s.a, s.b) for s in ground_route.segments]),
                              proposal=asdict(published))
                 writer.write(overlay)
                 count += 1
@@ -191,3 +252,5 @@ def run_tape(args, source, sink=None):
                              proposal=asdict(stopped))
     mode = "LIVE ACTUATION AVAILABLE" if actuate else "DRY RUN / NOT SENT"
     print(f"Processed {count} tape frames. {mode}\nVideo: {video_path}\nLog: {log_path}")
+    if raw_path is not None:
+        print(f"Raw recording ({recorded} frames): {raw_path}")

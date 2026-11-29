@@ -26,7 +26,8 @@ class Move:
 
 
 class Esp32DriveSink:
-    def __init__(self, host, turn_ms_per_rad=None, drive_ms_per_m=None, clock=monotonic):
+    def __init__(self, host, turn_ms_per_rad=None, drive_ms_per_m=None, clock=monotonic, recorder=None):
+        self._record = recorder  # optional black box: recorder(kind, **fields)
         self._sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         try:
             self._sock.connect((host, 4210))
@@ -86,12 +87,17 @@ class Esp32DriveSink:
                 self._pending = None
                 self._ready_after = now
             self._session, self._board_move, self._state = session, move, state
+            if self._record:
+                self._record("reply", seq=echo, session=session, move=move, state=state)
 
     def _send(self, now, move=None):
         self._sequence = max(self._sequence + 1, int(now * 1_000_000), move.id if move else 0)
         fields = ((self._session, move.id, move.turn, move.drive) if move else (0, 0, 0, 0))
         tag = "ENC" if move and move.has_motion and self._encoder else "CV"
         packet = ",".join(map(str, (tag, self._sequence, *fields))).encode("ascii")
+        if self._record:
+            self._record("send", tag=tag, seq=self._sequence, session=fields[0], move=fields[1],
+                         turn=fields[2], drive=fields[3])
         try:
             self._sock.send(packet)
         except OSError:
