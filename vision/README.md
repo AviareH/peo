@@ -93,7 +93,7 @@ Tuning, on the floor, with the black box running:
 1. Find the minimum PWM that still moves the robot with both sides equal. Set `--servo-min-pwm` a little above it.
 2. If the robot weaves on straights, lower `--servo-k-heading`. If it is slow to correct a heading error, raise it.
 3. If the robot drifts off the centre line, raise `--servo-k-offset`. If it snakes around the centre line, lower it.
-4. If corners overshoot, raise `--servo-latency-ms`. If they stop short, lower it. Also set `--servo-turn-rate-dps` to the measured turn-in-place rate.
+4. Corners are timed quarter turns: at the pivot the robot turns in place for 90 degrees at the measured rate for that direction, then lane following lines up the rest from the camera. If left corners end well short of the new lane, lower `--servo-left-turn-dps` (the turn runs longer); if they overshoot, raise it. The same applies to right corners with `--servo-right-turn-dps`. The defaults, 33 and 17 deg/s, were measured on the course; right turns are slower on this robot.
 More constants (slow zone, timeouts, ramp, skid-steer track) are in `ServoSettings` in `servo.py`.
 
 ### Obstacles (`--obstacles`)

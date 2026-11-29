@@ -65,8 +65,11 @@ def parse_args() -> argparse.Namespace:
     servo.add_argument("--servo-min-pwm", type=int, default=130,
                        help="Slowest PWM that still moves a side forward (default: 130, unmeasured)")
     servo.add_argument("--servo-turn-pwm", type=int, default=255, help="Turn-in-place PWM (default: 255)")
-    servo.add_argument("--servo-turn-rate-dps", type=float, default=42.,
-                       help="Measured turn-in-place rate at --servo-turn-pwm (default: 42)")
+    servo.add_argument("--servo-left-turn-dps", type=float, default=33.,
+                       help="Turn-in-place rate to the left at --servo-turn-pwm, deg/s; corners are "
+                            "timed from it (default: 33, measured on the course)")
+    servo.add_argument("--servo-right-turn-dps", type=float, default=17.,
+                       help="Same for right turns (default: 17, measured on the course)")
     servo.add_argument("--servo-latency-ms", type=float, default=150.,
                        help="Capture-to-command latency used to stop early (default: 150)")
     servo.add_argument("--servo-k-heading", type=float, default=1.0,
@@ -179,7 +182,8 @@ def parse_args() -> argparse.Namespace:
         try:
             args.servo_settings = ServoSettings(
                 cruise_pwm=args.servo_cruise_pwm, min_drive_pwm=args.servo_min_pwm,
-                turn_pwm=args.servo_turn_pwm, turn_rate_dps=args.servo_turn_rate_dps,
+                turn_pwm=args.servo_turn_pwm, left_turn_dps=args.servo_left_turn_dps,
+                right_turn_dps=args.servo_right_turn_dps,
                 latency_s=args.servo_latency_ms / 1000, k_heading=args.servo_k_heading,
                 k_offset=args.servo_k_offset)
         except ValueError as exc:

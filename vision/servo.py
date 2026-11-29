@@ -1,4 +1,4 @@
-"""Continuous camera-feedback steering for the ground planner (`--servo`).
+﻿"""Continuous camera-feedback steering for the ground planner (`--servo`).
 
 Instead of executing the planner's discrete Turn/Drive moves, every fresh
 `GroundRoute` is turned into a pair of signed side PWMs (-255..255, positive
@@ -14,14 +14,15 @@ forward) for the skid-steered robot. Only these route fields are read:
   Speed falls toward `min_drive_pwm` as the pivot (half a lane before the
   crossing line) comes closer, and the robot stops within
   `pivot_tolerance_m` plus the distance it covers during the latency.
-* corner / U-turn: turn in place at `turn_pwm` toward `turn_dir`. The angle
-  still to go is the new lane's heading, followed from frame to frame (the
-  candidate `heading + k*90 deg` nearest the previous value, so the planner
-  switching lanes mid-turn does not matter). The turn ends early by
-  `turn_rate * latency + turn_coast` and hands over to follow. With no lines
-  in view it keeps turning by dead reckoning for at most `blind_turn_s`
-  (the planner's own blind bookkeeping assumes discrete turns and is ignored).
-  A U-turn around the island is two such corners.
+* corner / U-turn: every corner is a quarter turn, so at the pivot the robot
+  turns in place at `turn_pwm` toward `turn_dir` for the time that angle takes
+  at the measured rate for that direction (`left_turn_dps`, `right_turn_dps`),
+  less the coast. The camera is not used mid-turn (the old and new lanes look
+  alike halfway round); lane following corrects the rest afterwards. A U-turn
+  around the island is two such corners.
+* safety latches (stay stopped until re-armed): a corner that overruns its
+  time by `corner_margin_s`, or an in-place spin outside a corner longer than
+  `max_spin_s`.
 * anything else (lost, blocked, stale, disarmed, unknown modes, planner
   stops): zero, immediately.
 
@@ -50,7 +51,11 @@ class ServoSettings:
     turn_pwm: int = 255              # in place needs near full power (200 gave only ~7 deg/s)
     min_turn_pwm: int = 200          # turns in place start here (skips the ramp through no motion)
     mps_per_pwm: float = .22 / 180   # forward speed model, linear through zero
-    turn_rate_dps: float = 42.       # turning in place at turn_pwm
+    # Turning in place at turn_pwm, measured on the course on 2026-11-29 (the bench gave
+    # 42 deg/s; left and right differ on the robot).
+    left_turn_dps: float = 33.
+    right_turn_dps: float = 17.
+    command_latency_s: float = .05   # laptop to motors, for stopping a timed turn
     latency_s: float = .15           # camera capture to motor command
     front_m: float = .24             # front of the robot ahead of the turn centre
     effective_track_m: float = .45   # skid steer: side speed difference per yaw rate (> 0.31 m body)
@@ -66,9 +71,12 @@ class ServoSettings:
     pivot_tolerance_m: float = .04   # pivot this close counts as reached (plus latency travel)
     max_creep_m: float = .35         # drive on at most this far to a pivot the planner turned before
     turn_coast_deg: float = 3.       # rotation after the stop command, besides latency
-    corner_timeout_s: float = 4.     # a 90 deg turn takes ~2.1 s at 42 deg/s
-    blind_turn_s: float = 2.5        # longest turn with no tape in view
+    min_corner_deg: float = 60.      # timed corner turn: the planner's quarter turn, kept within these
+    max_corner_deg: float = 110.
+    corner_margin_s: float = 3.      # a corner that takes this much longer than planned is stopped
+    max_spin_s: float = 3.           # longest in-place spin outside a corner
     post_corner_s: float = 1.5       # after a corner, read +-90 deg planner headings as the new lane
+    no_corner_after_s: float = 1.5   # ... and for this much longer, never start another corner
     slew_pwm_per_s: float = 600.     # largest increase per second on each side
     max_dt_s: float = .25            # longer gaps between updates count as this for ramps
 
@@ -78,21 +86,23 @@ class ServoSettings:
                 and 0 < self.min_drive_pwm <= self.cruise_pwm <= self.max_pwm <= 255
                 and 0 < self.min_turn_pwm <= self.turn_pwm <= self.max_pwm
                 and all(math.isfinite(v) for v in vars(self).values())
-                and self.mps_per_pwm > 0 and self.turn_rate_dps > 0 and self.latency_s >= 0
+                and self.mps_per_pwm > 0 and self.left_turn_dps > 0 and self.right_turn_dps > 0
+                and self.command_latency_s >= 0 and self.latency_s >= 0
                 and self.front_m > 0 and self.effective_track_m > 0
                 and self.k_heading >= 0 and self.k_offset >= 0 and self.soft_mps > 0
                 and 0 <= self.max_cross_deg < 80
                 and 0 < self.spin_exit_deg <= self.spin_enter_deg
                 and 0 < self.max_steer_deg < 80 and self.lane_half_m > 0
                 and self.slow_zone_m > 0 and self.pivot_tolerance_m >= 0 and self.max_creep_m >= 0
-                and self.turn_coast_deg >= 0 and self.corner_timeout_s > 0 and self.blind_turn_s >= 0
+                and self.turn_coast_deg >= 0 and 0 < self.min_corner_deg <= 90 <= self.max_corner_deg < 180
+                and self.corner_margin_s > 0 and self.max_spin_s > 0
                 and self.post_corner_s >= 0 and self.slew_pwm_per_s > 0 and self.max_dt_s > 0):
             raise ValueError("Invalid servo settings")
 
     @property
     def turn_lead_rad(self):
-        """Stop the turn this short of the target; it carries on through latency and coasting."""
-        return math.radians(self.turn_rate_dps * self.latency_s + self.turn_coast_deg)
+        """A planner turn smaller than this is finished by steering while driving."""
+        return math.radians(max(self.left_turn_dps, self.right_turn_dps) * self.latency_s + self.turn_coast_deg)
 
     @property
     def pivot_stop_m(self):
@@ -128,10 +138,12 @@ CORNER_REASONS = ("corner_turn", "corner_turn_blind")
 @dataclass
 class _Corner:
     direction: int
-    remaining: float                 # signed new-lane heading; reaches 0 when the turn is done
     started: float
     creep_m: float = 0.              # still to drive before turning in place
-    blind_s: float = 0.
+    angle_deg: float = 90.           # quarter turn to make
+    spin_needed: float = 0.          # seconds of spinning for that angle
+    spin_s: float = 0.               # seconds spun so far
+    allowed_s: float = 10.           # stop and latch if the whole corner takes longer
 
 
 @dataclass
@@ -146,13 +158,16 @@ class ServoController:
     _pivot: float | None = field(default=None, init=False)   # pivot distance, dead-reckoned between sightings
     _pivot_t: float | None = field(default=None, init=False)
     _settle_until: float = field(default=-math.inf, init=False)
+    _spin_since: float | None = field(default=None, init=False)
+    _fault: str | None = field(default=None, init=False)     # latched stop until reset (re-arm)
 
     # ---------------------------------------------------------------- public
 
     def reset(self):
-        """Forget corner and pivot state (disarm, new run)."""
+        """Forget corner and pivot state and any latched fault (disarm, new run)."""
         self._corner, self._pivot, self._pivot_t, self._spinning = None, None, None, False
         self._settle_until = -math.inf
+        self._spin_since, self._fault = None, None
 
     def stop(self, reason, now=None, keep_state=True):
         """Zero both sides now. Corner state survives a brief stale frame unless told otherwise."""
@@ -164,6 +179,9 @@ class ServoController:
     def update(self, route, now):
         """Side PWMs for one fresh route (a GroundRoute or anything with the same fields)."""
         dt = self._advance(now)
+        if self._fault:
+            # A corner or spin went wrong: stay stopped until the operator re-arms.
+            return self._halt(self._fault)
         if route is None:
             return self.stop("no_route", None)
         self._dead_reckon(dt)
@@ -172,6 +190,10 @@ class ServoController:
         mode, reason = route.mode, route.reason
         if mode in STOP_MODES or route.heading is None:
             return self.stop(reason or mode)
+        if mode == "turn" and reason == "corner_turn" and now < self._settle_until + self.cfg.no_corner_after_s:
+            # Just finished a corner: the planner's leftover turn is the timed turn's error,
+            # not another corner. Lane following corrects it.
+            return self._follow(route, now, track_pivot=False)
         if mode == "turn" and reason == "corner_turn":
             direction = route.turn_dir or _sign(route.heading)
             if direction and direction * route.heading > self.cfg.turn_lead_rad:
@@ -284,7 +306,12 @@ class ServoController:
         spin_limit = math.radians(cfg.spin_exit_deg if self._spinning else cfg.spin_enter_deg)
         self._spinning = abs(delta) > spin_limit
         if self._spinning:
+            if self._spin_since is None:
+                self._spin_since = now
+            elif now - self._spin_since > cfg.max_spin_s:
+                return self._latch("spin_timeout", **extra)
             return self._spin(_sign(delta), "spin", route.reason or "align_with_lane", **extra)
+        self._spin_since = None
         left, right = self._split(base, delta)
         return self._output(left, right, phase, route.reason or phase, **extra)
 
@@ -315,51 +342,62 @@ class ServoController:
             # The planner can commit while the pivot is still ahead (crossing line in the
             # blind zone); drive the rest first so the robot turns at the pivot.
             creep = min(cfg.max_creep_m, max(0., self._pivot - cfg.pivot_stop_m))
-        self._corner = _Corner(direction, remaining, now, creep)
+        # Turn the quarter turn the planner sees (a robot slightly askew turns a little more
+        # or less than 90), kept within sensible bounds, and stop early for the coast.
+        angle = min(cfg.max_corner_deg, max(cfg.min_corner_deg, direction * math.degrees(remaining)))
+        rate = math.degrees(self._turn_rate(direction))
+        spin_needed = max(0., (angle - cfg.turn_coast_deg) / rate - cfg.command_latency_s)
+        allowed = spin_needed + cfg.corner_margin_s + creep / self._speed(cfg.min_drive_pwm)
+        self._corner = _Corner(direction, now, creep, angle_deg=angle, spin_needed=spin_needed, allowed_s=allowed)
         self._pivot = self._pivot_t = None
         self._spinning = False
         return self._corner_step(None, now, 0.)
 
     def _corner_step(self, route, now, dt):
+        """Timed quarter turn, then lane following corrects what is left.
+
+        Every corner is 90 degrees. The camera is reliable before and after a turn but
+        not in the middle (the old and new lanes look alike halfway round; on 2026-11-29
+        that froze the reading and the robot spun for 17 s). So the turn itself is timed
+        from the measured turning rate for that direction, and the camera only takes
+        over again once the turn is done.
+        """
         cfg, c = self.cfg, self._corner
         moving_forward = self._left > 0 and self._right > 0
         spinning = _sign(self._right) == c.direction and _sign(self._left) == -c.direction
-        if now - c.started > cfg.corner_timeout_s:
-            return self._end_corner("corner_turn_timeout")
+        if now - c.started > c.allowed_s:
+            return self._latch("corner_turn_timeout")
         if route is not None:
             if route.mode == "blocked" or route.reason in ("camera_blocked", "calibration_required"):
-                return self._halt(route.reason or route.mode)   # wait; the timeout still runs
-            if route.reason == "corner_turn_abandoned":
-                return self._end_corner("corner_turn_abandoned")
+                return self._halt(route.reason or route.mode)   # pause; the timeout still runs
             if moving_forward and c.creep_m > 0:
                 c.creep_m -= self._speed((self._left + self._right) / 2) * dt
-            if route.heading is not None and route.reason != "corner_turn_blind":
-                # The new lane is whichever quarter turn of the planner's heading is
-                # nearest the last estimate.
-                options = [_wrap(route.heading + k * math.pi / 2) for k in range(-2, 3)]
-                c.remaining = min(options, key=lambda h: abs(_wrap(h - c.remaining)))
-                c.blind_s = 0.
-            else:
-                if spinning:
-                    c.remaining -= c.direction * math.radians(cfg.turn_rate_dps) * dt
-                c.blind_s += dt
-                if c.blind_s > cfg.blind_turn_s:
-                    return self._end_corner("corner_blind_timeout")
-        extra = dict(remaining_deg=math.degrees(c.remaining))
-        blind = c.blind_s > 0
+            if spinning:
+                c.spin_s += dt
+        rate = self._turn_rate(c.direction)
+        extra = dict(remaining_deg=c.direction * max(0., c.angle_deg - math.degrees(rate) * c.spin_s))
         if c.creep_m > 0:
-            if blind:
+            if route is not None and route.heading is None:
                 return self._halt("corner_creep_blind", **extra)
             p = cfg.min_drive_pwm
             return self._output(p, p, "creep", "corner_creep", pivot_m=c.creep_m, **extra)
-        if c.direction * c.remaining <= cfg.turn_lead_rad:
-            # Close enough: latency and coasting finish the turn; follow takes over.
+        if c.spin_s >= c.spin_needed:
+            # Turned the timed amount: lane following lines up the rest from the camera.
             self._corner = None
             self._settle_until = now + cfg.post_corner_s
             return self._halt("corner_done", **extra)
-        return self._spin(c.direction, "blind" if blind else "corner",
-                          "corner_turn_blind" if blind else "corner_turn", **extra)
+        return self._spin(c.direction, "corner", "corner_turn", **extra)
+
+    def _turn_rate(self, direction):
+        """Measured turning rate in place (rad/s); left and right differ on this robot."""
+        return math.radians(self.cfg.left_turn_dps if direction > 0 else self.cfg.right_turn_dps)
 
     def _end_corner(self, reason):
         self._corner = None
         return self._halt(reason)
+
+    def _latch(self, reason, **extra):
+        """Stop and stay stopped until re-armed: a turn that went wrong must not restart."""
+        self._corner = None
+        self._fault = reason
+        return self._halt(reason, **extra)

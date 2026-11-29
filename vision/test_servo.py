@@ -103,79 +103,109 @@ class ServoTests(unittest.TestCase):
             self.assertIsInstance(command.right, int)
             json.dumps(command.summary(), allow_nan=False)
 
+    def run_corner(self, direction, heading_deg=90, dt=.06, reading=None):
+        """Start a corner from a planner turn and step until it ends; return (command, seconds)."""
+        command = self.step(route("turn", heading=direction * math.radians(heading_deg), turn_dir=direction))
+        self.assertEqual(command.phase, "corner")
+        start = self.t
+        for _ in range(400):
+            if command.phase != "corner":
+                break
+            # Mid-turn readings are ignored: feed nonsense to prove it.
+            command = self.step(route("turn", heading=reading if reading is not None else math.radians(-43),
+                                      turn_dir=direction), dt=dt)
+        return command, self.t - start
+
+    def test_corner_is_a_timed_quarter_turn_at_the_rate_for_that_direction(self):
+        for direction, rate in ((1, self.cfg.left_turn_dps), (-1, self.cfg.right_turn_dps)):
+            with self.subTest(direction=direction):
+                self.servo, self.t = ServoController(self.cfg), 0.
+                command, seconds = self.run_corner(direction)
+                self.assertEqual((command.left, command.right, command.reason), (0, 0, "corner_done"))
+                expected = (90 - self.cfg.turn_coast_deg) / rate - self.cfg.command_latency_s
+                self.assertAlmostEqual(seconds, expected, delta=.15)
+
+    def test_corner_spins_toward_the_turn_at_full_power(self):
+        for direction in (1, -1):
+            with self.subTest(direction=direction):
+                self.servo, self.t = ServoController(self.cfg), 0.
+                command = self.step(route("turn", heading=direction * math.radians(90), turn_dir=direction))
+                self.assertEqual((command.left, command.right),
+                                 (-direction * self.cfg.min_turn_pwm, direction * self.cfg.min_turn_pwm))
+                for _ in range(5):
+                    command = self.step(route("turn", heading=0., turn_dir=direction))
+                self.assertEqual((command.left, command.right),
+                                 (-direction * self.cfg.turn_pwm, direction * self.cfg.turn_pwm))
+
+    def test_corner_ignores_frozen_mid_turn_readings(self):
+        # Live, the reading froze at -43 degrees for 4 s and the robot spun for 17 s.
+        command, seconds = self.run_corner(-1, reading=math.radians(-43))
+        self.assertEqual(command.reason, "corner_done")
+        self.assertLess(seconds, 90 / self.cfg.right_turn_dps + .5)
+
+    def test_askew_robot_turns_what_the_planner_sees_within_bounds(self):
+        _, near = self.run_corner(1, heading_deg=75)
+        self.servo, self.t = ServoController(self.cfg), 0.
+        _, far = self.run_corner(1, heading_deg=100)
+        self.assertLess(near, far)
+        self.servo, self.t = ServoController(self.cfg), 0.
+        _, capped = self.run_corner(1, heading_deg=170)
+        self.assertLessEqual(capped, (self.cfg.max_corner_deg - self.cfg.turn_coast_deg) / self.cfg.left_turn_dps + .1)
+
+    def test_after_the_corner_lane_following_lines_up_the_rest(self):
+        command, _ = self.run_corner(1)
+        self.assertEqual(command.reason, "corner_done")
+        command = self.settle(route("follow", heading=math.radians(8), centre=.05), 5)
+        self.assertEqual(command.phase, "follow")
+        self.assertGreater(command.right, command.left)        # still steering left a little
+
+    def test_a_short_timed_turn_is_corrected_not_turned_again(self):
+        command, _ = self.run_corner(-1)
+        self.assertEqual(command.reason, "corner_done")
+        # The planner still reports 20 degrees of corner turn left: correct it, never a new quarter turn.
+        for _ in range(10):
+            command = self.step(route("turn", heading=math.radians(-20), turn_dir=-1))
+            self.assertNotEqual(command.phase, "corner")
+        self.assertGreater(command.left, command.right)   # turning right to finish
+
+    def test_corner_paused_by_a_blocked_camera_overruns_and_latches(self):
+        self.step(route("turn", heading=math.radians(90), turn_dir=1))
+        blocked = route("lost", heading=None, reason="camera_blocked")
+        for _ in range(int((90 / self.cfg.left_turn_dps + self.cfg.corner_margin_s + 1) / .2) + 5):
+            command = self.step(blocked, dt=.2)
+        self.assertEqual((command.left, command.right), (0, 0))
+        self.assertEqual(self.step(route()).reason, "corner_turn_timeout")   # stays latched
+
+    def test_latched_stop_holds_until_rearmed(self):
+        self.servo._fault = "corner_turn_timeout"
+        for r in (route("turn", heading=math.radians(80), turn_dir=1), route()):
+            command = self.step(r)
+            self.assertEqual((command.left, command.right), (0, 0))
+        self.servo.reset()                          # disarm and arm again
+        self.assertGreater(self.settle(route()).left, 0)
+
+    def test_endless_spin_outside_a_corner_stops(self):
+        r = route("turn", heading=math.radians(35), reason="align_with_lane")
+        command = self.step(r)
+        self.assertEqual(command.phase, "spin")
+        for _ in range(int(self.cfg.max_spin_s / .06) + 3):
+            command = self.step(r)
+        self.assertEqual((command.left, command.right, command.reason), (0, 0, "spin_timeout"))
+
     def test_pivot_with_unknown_direction_stops(self):
         self.settle(route(cross_ahead=.8))
         command = self.step(route(cross_ahead=.47))
         self.assertEqual((command.left, command.right, command.reason), (0, 0, "pivot_direction_unknown"))
 
-    def test_corner_turn_spins_and_stops_before_the_target(self):
-        for direction in (1, -1):
-            with self.subTest(direction=direction):
-                self.servo = ServoController(self.cfg)
-                lead = math.degrees(self.cfg.turn_lead_rad)
-                command = self.step(route("turn", heading=direction * math.radians(90), turn_dir=direction))
-                self.assertEqual(command.phase, "corner")
-                self.assertEqual((command.left, command.right),
-                                 (-direction * self.cfg.min_turn_pwm, direction * self.cfg.min_turn_pwm))
-                for degrees in (85, 70, 40, lead + 3):
-                    command = self.step(route("turn", heading=direction * math.radians(degrees), turn_dir=direction))
-                    self.assertEqual(command.phase, "corner")
-                    self.assertGreaterEqual(direction * command.right, self.cfg.min_turn_pwm)
-                    self.assertEqual(command.left, -command.right)
-                self.assertEqual(command.right, direction * self.cfg.turn_pwm)  # ramped up to full
-                command = self.step(route("turn", heading=direction * math.radians(lead - 1), turn_dir=direction))
-                self.assertEqual((command.left, command.right, command.reason), (0, 0, "corner_done"))
-                # The planner still says turn with a small residual: steer while driving.
-                command = self.settle(route("turn", heading=direction * math.radians(5), turn_dir=direction), 5)
-                self.assertEqual(command.phase, "follow")
-                self.assertGreater(min(command.left, command.right), 0)
-
-    def test_corner_follows_the_new_lane_when_the_planner_still_reports_the_old_one(self):
+    def test_reaching_the_pivot_starts_the_corner(self):
         self.settle(route("approach", cross_ahead=.7, turn_dir=1))
         command = self.step(route("approach", cross_ahead=.46, turn_dir=1))
         self.assertEqual(command.phase, "corner")
         self.assertAlmostEqual(command.remaining_deg, 90, delta=1)
-        # Rotating left, the old lane appears to the right; the new one is a quarter turn over.
-        command = self.step(route("approach", heading=math.radians(-30), cross_ahead=.5, turn_dir=1))
-        self.assertAlmostEqual(command.remaining_deg, 60, delta=.5)
-        # Planner switches to the new lane: same estimate, no jump.
-        command = self.step(route("turn", heading=math.radians(55), turn_dir=1))
-        self.assertAlmostEqual(command.remaining_deg, 55, delta=.5)
-        self.assertEqual(command.phase, "corner")
-
-    def test_blind_turn_keeps_turning_then_gives_up(self):
-        self.step(route("turn", heading=math.radians(90), turn_dir=1))
-        blind = route("turn", heading=None, turn_dir=1, reason="corner_turn_blind")
-        command = self.step(blind)
-        self.assertEqual(command.phase, "blind")
-        self.assertLess(command.remaining_deg, 90)
-        lost = route("lost", heading=None, reason="no_reliable_tape")
-        command = self.step(lost)
-        self.assertEqual(command.phase, "blind")
-        self.assertGreater(command.right, 0)
-        # Lines reappear: tracking resumes from the dead-reckoned estimate.
-        command = self.step(route("follow", heading=math.radians(80)))
-        self.assertEqual(command.phase, "corner")
-        self.assertAlmostEqual(command.remaining_deg, 80, delta=.5)
-        for _ in range(int(self.cfg.blind_turn_s / .2) + 2):
-            command = self.step(lost, dt=.2)
-            if not command.moving:
-                break
-        self.assertFalse(command.moving)
-        self.assertIn(command.reason, ("corner_blind_timeout", "corner_done", "corner_turn_timeout"))
-
-    def test_corner_times_out(self):
-        self.step(route("turn", heading=math.radians(90), turn_dir=1))
-        for _ in range(30):
-            command = self.step(route("turn", heading=math.radians(90), turn_dir=1), dt=.2)
-            if not command.moving:
-                break
-        self.assertEqual(command.reason, "corner_turn_timeout")
 
     def test_blind_turn_the_controller_did_not_start_stops(self):
         command = self.step(route("turn", heading=None, turn_dir=1, reason="corner_turn_blind"))
         self.assertFalse(command.moving)
-
     def test_planner_stops_and_unknown_modes_give_zero_immediately(self):
         for r in (route("lost", heading=None, reason="no_reliable_tape"),
                   route("lost", reason="corner_direction_unknown"),
@@ -189,8 +219,7 @@ class ServoTests(unittest.TestCase):
                 self.assertEqual((command.left, command.right), (0, 0))
 
     def test_post_corner_reads_old_lane_heading_as_the_new_lane(self):
-        for degrees in (90, 60, 30, 5):
-            command = self.step(route("turn", heading=math.radians(degrees), turn_dir=1))
+        command, _ = self.run_corner(1)
         self.assertEqual(command.reason, "corner_done")
         command = self.step(route("follow", heading=math.radians(-86), centre=.3))
         self.assertEqual(command.phase, "realign")
