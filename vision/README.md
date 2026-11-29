@@ -76,6 +76,26 @@ With `--debug`, the right panel is the top-down map: green lines along the lane,
 .\vision\.venv\Scripts\python.exe vision\run.py --stream http://192.168.4.1/stream --method tape --tape-planner ground --calibration vision\camera_calibration.json --preview --debug
 ```
 
+### Obstacles (`--obstacles`)
+
+Add `--obstacles` to the ground planner to detect obstacles with the camera and drive round them. Nothing is assumed about what they look like:
+
+* **Not floor, and standing up**: the floor's colour is learned from the strip just in front of the robot (brightness is compared within each image row, so glare and light falloff do not count). A patch that differs counts only if it rises toward the horizon like a standing object; flat marks, cracks, shadows and anything bluish (tape) are ignored. It must be seen in about four frames running.
+* **Where it is**: the lowest pixel of each object column is where it meets the floor, and the calibration turns that into metres, up to 1.2 m ahead (the measured calibration reaches 1.13 m; further out walls land in the wrong place).
+* **Memory**: the robot's own motion is measured from the floor texture (visual odometry, about 1 % error in tests), so obstacles are remembered after they leave the narrow view, for example while passing them. Out of view they fade after about 7 s.
+* **Inside the course only**: anything seen through a tape line (walls, chairs, posts beyond the tape) does not cause a detour, but drive and turn checks still keep the robot off it.
+* **Detour**: the robot body is 31 cm wide with its front 24 cm ahead of the middle-wheel axle; 6 cm of clearance (`--obstacle-clearance-cm`) is added. The planner picks the sideways offset nearest the lane centre that clears the obstacle, preferring to stay inside the tape (up to 8 cm over is allowed), keeps to the same side once committed, and comes back to the centre once past. Every drive is shortened to stop short of an obstacle (`obstacle_ahead`), a turn in place needs room for the front corners (`obstacle_too_close_to_turn`), and a lane with no gap stops the robot (`obstacle_blocked`).
+
+`--obstacle-parallax` also flags things that do not move like the floor when the robot moves, which catches floor-coloured objects; it is off by default until it has been checked on real footage.
+
+With `--debug`, obstacle contacts are red dots on the camera view; on the top-down map remembered obstacles are red, this frame's contacts yellow, the detour line orange and the robot outline grey. The log and black box record the obstacle status, nearest obstacle, detour offset and measured motion per frame.
+
+```powershell
+.\vision\.venv\Scripts\python.exe vision\run.py --stream http://192.168.4.1/stream --method tape --tape-planner ground --calibration vision\camera_calibration.json --obstacles --preview --debug
+```
+
+Limits: tested on rendered scenes and on the four tape recordings (no obstacles, 1.8 % of frames flagged, all real objects at the far end of the lane). Not yet tested on real obstacles. Low objects (a few cm) and thin chair legs may be missed; floor-coloured objects need `--obstacle-parallax`. The rear of the robot is not measured, so reversing is never planned. Processing is about 55 ms per frame.
+
 ### Tune detection on recordings
 
 1. Record the actual tape, floor, shadows and lighting with the intended camera settings. Start with `--tape-hsv-low 88 38 40 --tape-hsv-high 140 255 255`. OpenCV hue spans 0–179 and saturation/value span 0–255. The lower saturation and value limits help retain washed-out blue tape under glare; adjust hue and lower limits while watching which background pixels enter the mask.

@@ -7,9 +7,13 @@ from drawing import draw_text
 
 
 def render_tape(frame, route, proposal, cal, cfg, processing_ms, age_ms, debug, armed=False,
-                can_arm=False, side_panel=None):
+                can_arm=False, side_panel=None, obstacle_px=None):
     height, width = frame.shape[:2]
     overlay = frame.copy()
+    if obstacle_px is not None and len(obstacle_px):
+        # Where obstacles meet the floor.
+        for x, y in np.rint(obstacle_px).astype(int):
+            cv2.circle(overlay, (int(x), int(y)), 2, (0, 0, 255), -1)
     if route is not None:
         selected = route.selected != 0
         overlay[selected] = overlay[selected] // 2 + np.array([0, 105, 0], np.uint8)

@@ -29,6 +29,7 @@ import numpy as np
 from tape import TapeSettings, _color_masks
 from tape_geometry import Calibration, StepLimits
 from tape_proposal import Drive, Turn
+from obstacles import ObstacleDetector, ObstacleSettings, drive_clearance, lane_detour, turn_is_clear
 
 
 @dataclass(frozen=True)
@@ -87,6 +88,9 @@ class GroundRoute:
     target: tuple[float, float] | None = None # robot-frame target of the drive
     actions: tuple = ()
     reason: str = ""
+    obstacles: object = None                  # ObstacleView when obstacle avoidance is on
+    obstacle_status: str = "off"              # off, clear, detour, blocked
+    detour: float | None = None               # lateral offset driven to get round an obstacle
 
 
 def _wrap(angle):
@@ -230,6 +234,40 @@ def sharpness(frame):
     return float(cv2.Laplacian(grey, cv2.CV_64F).var())
 
 
+def inside_course(points, segments, heading=None, extend_m=.05, side_extend_m=1.0):
+    """Drop points seen through a tape line: walls, furniture and posts outside the course.
+
+    A point is outside when the straight line from the robot to it crosses a
+    tape segment. Segments are lengthened a little; side lines (along the lane
+    heading) a lot, because the camera does not see the tape beside the robot
+    and sight lines to a wall beside the lane pass through that blind part.
+    Points with no tape in between, including remembered ones, are kept.
+    """
+    if points is None or not len(points) or not segments:
+        return points
+    p = np.asarray(points, float)
+    a = np.array([s.a for s in segments], float)
+    b = np.array([s.b for s in segments], float)
+    d = b - a
+    length = np.linalg.norm(d, axis=1, keepdims=True)
+    unit = d / np.maximum(length, 1e-9)
+    extend = np.full((len(segments), 1), extend_m)
+    if heading is not None:
+        along = np.array([abs(_fold(s.angle - heading)) < math.radians(20) for s in segments])
+        extend[along] = side_extend_m
+    a, b = a - extend * unit, b + extend * unit
+    cross = lambda u, v: u[..., 0] * v[..., 1] - u[..., 1] * v[..., 0]
+    # Robot at the origin to each point (rows) against each tape segment (columns).
+    r = p[:, None, :]
+    s = (b - a)[None, :, :]
+    denom = cross(r, s)
+    with np.errstate(divide="ignore", invalid="ignore"):
+        t = cross(a[None], s) / denom          # along robot -> point
+        u = cross(a[None], r) / denom          # along the tape segment
+    blocked = (np.abs(denom) > 1e-12) & (t > 0) & (t < 1) & (u >= 0) & (u <= 1)
+    return p[~blocked.any(1)]
+
+
 def course_axis(segments):
     """Dominant direction of a square-cornered layout, modulo 90 degrees, in (-pi/4, pi/4]."""
     if not segments:
@@ -245,6 +283,7 @@ def course_axis(segments):
 class GroundPlanner:
     """Per-frame planner with a little memory for corners. Never sends motion itself."""
     cfg: GroundSettings = field(default_factory=GroundSettings)
+    obstacles: ObstacleSettings | None = None  # None: no obstacle detection (tape only)
     heading: float | None = field(default=None, init=False)   # tracked lane heading (robot-relative)
     corner_dir: int = field(default=0, init=False)
     corner_vote: float = field(default=0.0, init=False)  # accumulated open-side evidence, + left
@@ -253,6 +292,20 @@ class GroundPlanner:
     turning: bool = field(default=False, init=False)
     _projector: Projector | None = field(default=None, init=False, repr=False)
     _cal_id: int | None = field(default=None, init=False, repr=False)
+    _detector: ObstacleDetector | None = field(default=None, init=False, repr=False)
+    _side: int = field(default=0, init=False, repr=False)    # side of the current detour
+
+    def __post_init__(self):
+        if self.obstacles is not None:
+            self._detector = ObstacleDetector(self.obstacles)
+
+    def _obstacle_points(self, route):
+        view = route.obstacles
+        return None if view is None else view.points
+
+    def _turn_clear(self, route):
+        points = self._obstacle_points(route)
+        return points is None or turn_is_clear(points, self.obstacles)
 
     def reset(self):
         self.heading, self.corner_dir, self.corner_pivot, self.corner_age = None, 0, None, 0
@@ -271,6 +324,9 @@ class GroundPlanner:
         bev = self._projector.birdseye(mask)
         segments = extract_segments(bev, self._projector, self.cfg)
         route = GroundRoute("tracked", mask, bev, segments)
+        if self._detector is not None:
+            route.obstacles = self._detector.update(frame, mask, self._projector)
+            route.obstacle_status = "clear"
         return self._plan(route, limits)
 
     # ------------------------------------------------------------------ planning
@@ -426,13 +482,40 @@ class GroundPlanner:
                 return self._turn(route, heading, limits, "corner_turn")
             self.turning = False
             self.corner_dir, self.corner_pivot, self.corner_vote = 0, None, 0.0
-        if abs(heading) > self.cfg.drive_heading_rad:
-            return self._turn(route, heading, limits, "align_with_lane")
         d = np.array([math.sin(heading), math.cos(heading)])
         n = np.array([d[1], -d[0]])
+        if self.obstacles is not None and route.obstacles is not None:
+            inside = inside_course(route.obstacles.points, route.segments, heading)
+            lateral, side, status = lane_detour(inside, heading, centre, route.cross_ahead,
+                                                self.obstacles, self._side)
+            route.obstacle_status = status
+            self._side = side
+            if status == "blocked":
+                route.mode = "blocked"
+                return self._stop(route, "obstacle_blocked")
+            if status == "detour":
+                route.detour = lateral
+                return self._detour(route, heading, lateral, d, n, limits)
+        if abs(heading) > self.cfg.drive_heading_rad:
+            return self._turn(route, heading, limits, "align_with_lane")
         target = centre * n + self.cfg.aim_m * d
         route.mode = "follow"
         return self._drive_to(route, target, limits, "lane_follow", heading)
+
+    def _detour(self, route, heading, lateral, d, n, limits):
+        """Head for the clear sideways offset, aiming closer in when the far aim would clip the obstacle."""
+        points = route.obstacles.points
+        options = []
+        for aim in sorted({self.cfg.aim_m, .6, .45, .35}, reverse=True):
+            target = lateral * n + aim * d
+            angle = math.atan2(target[0], target[1])
+            wanted = min(float(np.hypot(*target)), limits.max_step_m)
+            options.append((min(drive_clearance(points, angle, self.obstacles), wanted) / wanted, -aim, target))
+            if options[-1][0] >= 1:
+                break
+        _, _, target = max(options, key=lambda o: (o[0], -o[1]))  # most room, then the gentler aim
+        route.mode = "avoid"
+        return self._drive_to(route, target, limits, "obstacle_detour", heading)
 
     def _drive_to(self, route, target, limits, reason, heading):
         angle = math.atan2(target[0], target[1])
@@ -442,9 +525,20 @@ class GroundPlanner:
         if abs(angle) > self.cfg.drive_heading_rad:
             # Too far off to drive straight there: face it first.
             return self._turn(route, angle, limits, reason)
+        turn = 0.0 if abs(angle) <= limits.deadband_rad else angle
+        points = self._obstacle_points(route)
+        if points is not None:
+            # Never drive the front into an obstacle: stop short by the clearance.
+            room = drive_clearance(points, turn, self.obstacles)
+            if room < distance:
+                distance = room
+                if distance < limits.min_step_m:
+                    route.mode = "blocked"
+                    return self._stop(route, "obstacle_ahead")
+                angle = turn
+                target = (distance * math.sin(angle), distance * math.cos(angle))
         if distance < limits.min_step_m:
             return self._stop(route, "step_too_short")
-        turn = 0.0 if abs(angle) <= limits.deadband_rad else angle
         route.target = (distance * math.sin(angle), distance * math.cos(angle))
         route.actions = (Turn(turn), Drive(distance))
         route.reason = reason
@@ -453,6 +547,9 @@ class GroundPlanner:
     def _turn(self, route, angle, limits, reason):
         if abs(angle) <= limits.deadband_rad:
             return self._stop(route, "aligned")
+        if not self._turn_clear(route):
+            route.mode = "blocked"
+            return self._stop(route, "obstacle_too_close_to_turn")
         route.mode = "turn"
         route.actions = (Turn(math.copysign(min(abs(angle), limits.max_turn_rad), angle)),)
         route.reason = reason
@@ -461,6 +558,9 @@ class GroundPlanner:
     def _no_lines(self, route, limits):
         route.status = "no_reliable_tape"
         if self.turning and self.heading is not None and abs(self.heading) > limits.deadband_rad:
+            if not self._turn_clear(route):
+                route.mode = "blocked"  # keep the corner plan; wait rather than swing into it
+                return self._stop(route, "obstacle_too_close_to_turn")
             # Mid-turn with nothing in view: finish the commanded turn by dead reckoning.
             step = math.copysign(min(abs(self.heading), limits.max_turn_rad), self.heading)
             self.heading = _wrap(self.heading - step)
@@ -512,7 +612,7 @@ def to_tape_route(route: GroundRoute, projector: Projector | None):
     return shown
 
 
-def render_birdseye(route: GroundRoute, projector: Projector, limits: StepLimits):
+def render_birdseye(route: GroundRoute, projector: Projector, limits: StepLimits, body=None):
     """Top-down debug map: tape, segments, lane centre, pivot and planned move."""
     cfg = projector.cfg
     w, h = projector.size
@@ -539,6 +639,20 @@ def render_birdseye(route: GroundRoute, projector: Projector, limits: StepLimits
                  (0, 255, 255), 1, cv2.LINE_AA)
         if route.cross_ahead:
             cv2.drawMarker(image, to_px(route.centre * n + far * d), (0, 165, 255), cv2.MARKER_TILTED_CROSS, 14, 2)
+    if route.obstacles is not None:
+        view = route.obstacles
+        size = max(1, int(round(.015 / cfg.resolution_m)))
+        for p in view.points:
+            cv2.circle(image, to_px(p), size + 1, (0, 0, 255), -1)
+        for p in view.contacts:
+            cv2.circle(image, to_px(p), 1, (0, 200, 255), -1)
+        if route.detour is not None and heading is not None:
+            d = np.array([math.sin(heading), math.cos(heading)])
+            n = np.array([d[1], -d[0]])
+            cv2.line(image, to_px(route.detour * n), to_px(route.detour * n + 1.5 * d), (0, 140, 255), 1, cv2.LINE_AA)
+        hw, front = body or (ObstacleSettings.robot_half_width_m, ObstacleSettings.front_reach_m)
+        body = [(hw, front), (-hw, front), (-hw, -.10), (hw, -.10)]  # robot outline (rear not measured)
+        cv2.polylines(image, [np.array([to_px(p) for p in body], np.int32)], True, (200, 200, 200), 1)
     origin = to_px((0, 0))
     cv2.circle(image, (origin[0], min(origin[1], h - 4)), 5, (255, 255, 255), -1)
     if route.target is not None:
@@ -549,5 +663,7 @@ def render_birdseye(route: GroundRoute, projector: Projector, limits: StepLimits
         tip = (origin[0] - int(60 * math.sin(a)), min(origin[1], h - 4) - int(60 * math.cos(a)))
         cv2.arrowedLine(image, (origin[0], min(origin[1], h - 4)), tip, (255, 0, 255), 2, tipLength=.2)
     label = route.mode + (f" / corner {'LEFT' if route.turn_dir > 0 else 'RIGHT'}" if route.turn_dir else "")
+    if route.obstacle_status != "off":
+        label += f" / obstacles {route.obstacle_status}"
     cv2.putText(image, label, (6, 16), cv2.FONT_HERSHEY_SIMPLEX, .45, (255, 255, 255), 1, cv2.LINE_AA)
     return image

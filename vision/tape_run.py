@@ -10,6 +10,7 @@ import time
 from uuid import uuid4
 
 import cv2
+import numpy as np
 from drawing import draw_drive_mode
 
 from live_capture import LiveCapture
@@ -27,6 +28,24 @@ def write_record(log, **record):
     log.flush()
 
 
+def obstacle_summary(route, points=False):
+    """Obstacle fields for the log and black box; empty when obstacle detection is off."""
+    if route is None or route.obstacles is None:
+        return {}
+    view = route.obstacles
+    nearest = None
+    if len(view.points):
+        i = int(view.points[:, 1].argmin())
+        nearest = [round(float(v), 3) for v in view.points[i]]
+    summary = dict(obstacle_status=route.obstacle_status, obstacle_cells=len(view.points),
+                   obstacle_nearest_m=nearest, detour_m=None if route.detour is None else round(route.detour, 3),
+                   odometry=view.odometry,
+                   moved_m=None if view.moved is None else [round(v, 4) for v in view.moved])
+    if points:
+        summary["obstacle_points_m"] = np.round(view.points, 3).tolist()
+    return summary
+
+
 def run_tape(args, source, sink=None):
     run_id = uuid4().hex
     live = bool(args.stream)
@@ -39,7 +58,8 @@ def run_tape(args, source, sink=None):
     log = None
     count = 0
     recovery = SingleLineRecovery()
-    ground = GroundPlanner() if args.tape_planner == "ground" else None
+    obstacle_settings = getattr(args, "obstacle_settings", None)
+    ground = GroundPlanner(obstacles=obstacle_settings) if args.tape_planner == "ground" else None
     raw_writer = raw_path = None
     recorded = 0
     with ExitStack() as resources:
@@ -86,6 +106,7 @@ def run_tape(args, source, sink=None):
                          calibration_error=detail, rotate=args.rotate, max_width=args.max_width,
                          debug=args.debug, start_seconds=args.start_seconds,
                          tape_planner=args.tape_planner, drive_host=args.drive_host if live else None,
+                         obstacle_settings=asdict(obstacle_settings) if obstacle_settings else None,
                          blackbox_file=str(blackbox.path) if blackbox else None)
             reason = "source_failure"
             capture = (LiveCapture(source, args.stream_timeout_ms, args.max_frame_age_ms, args.drive_host)
@@ -139,7 +160,11 @@ def run_tape(args, source, sink=None):
                     candidate = base.stop("stale_frame")
                 side_panel = None
                 if args.debug and ground_route is not None and ground._projector is not None:
-                    side_panel = render_birdseye(ground_route, ground._projector, args.step_limits)
+                    body = (obstacle_settings.robot_half_width_m, obstacle_settings.front_reach_m) \
+                        if obstacle_settings else None
+                    side_panel = render_birdseye(ground_route, ground._projector, args.step_limits, body)
+                seen = ground_route.obstacles if ground_route is not None else None
+                obstacle_px = seen.contact_px if seen is not None else None
                 now = time.monotonic()
                 processing_ms = (time.perf_counter() - started) * 1000
                 if not candidate.fresh_at(now):
@@ -147,7 +172,7 @@ def run_tape(args, source, sink=None):
                 drive_mode = capture.drive_mode if live else None
                 overlay = render_tape(frame, route, candidate, cal, args.tape_settings,
                                       processing_ms, (now-received)*1000, args.debug, armed,
-                                      actuate and args.preview, side_panel)
+                                      actuate and args.preview, side_panel, obstacle_px)
                 if writer is None:
                     output_size = overlay.shape[1::-1]
                     writer = cv2.VideoWriter(str(video_path), cv2.VideoWriter_fourcc(*"mp4v"),
@@ -188,12 +213,13 @@ def run_tape(args, source, sink=None):
                                     drive_mode=drive_mode, status=published.status, reason=published.reason,
                                     detection=published.detection, **action_summary(published.actions),
                                     target_m=published.target_left_forward_m,
-                                    ground_mode=ground_route.mode if ground_route is not None else None)
+                                    ground_mode=ground_route.mode if ground_route is not None else None,
+                                    **obstacle_summary(ground_route))
                 stop_changed = not published.actions and published != candidate
                 if stop_changed or armed != was_armed:
                     overlay = render_tape(frame, route, published, cal, args.tape_settings,
                                           processing_ms, age_ms, args.debug, armed, actuate and args.preview,
-                                          side_panel)
+                                          side_panel, obstacle_px)
                     if live:
                         draw_drive_mode(overlay, drive_mode)
                     if args.preview:
@@ -221,7 +247,8 @@ def run_tape(args, source, sink=None):
                                  else round(math.degrees(ground_route.heading), 2),
                                  centre_m=ground_route.centre, crossing_ahead_m=ground_route.cross_ahead,
                                  turn_dir=ground_route.turn_dir,
-                                 segments_m=[(s.a, s.b) for s in ground_route.segments]),
+                                 segments_m=[(s.a, s.b) for s in ground_route.segments],
+                                 **obstacle_summary(ground_route, points=True)),
                              proposal=asdict(published))
                 writer.write(overlay)
                 count += 1

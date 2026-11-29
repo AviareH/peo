@@ -35,6 +35,13 @@ def parse_args() -> argparse.Namespace:
     tape.add_argument("--tape-planner", choices=["image", "ground"], default="image",
                       help="image: original two-line image tracker. ground: top-down planner for the "
                            "90 cm square-cornered course; handles single lines and corners (needs --calibration)")
+    tape.add_argument("--obstacles", action="store_true",
+                      help="Detect obstacles with the camera and drive round them (needs --tape-planner ground)")
+    tape.add_argument("--obstacle-parallax", action="store_true",
+                      help="Also flag things that do not move like the floor (catches floor-coloured "
+                           "objects; not yet checked on real footage)")
+    tape.add_argument("--obstacle-clearance-cm", type=float, default=6.,
+                      help="Gap kept between the robot body and an obstacle (default: 6)")
     tape.add_argument("--blackbox", action="store_true",
                       help="Record vision commands, ESP32 replies and encoder counts for a live run "
                            "(always on with --actuate/--actuate-encoders)")
@@ -121,6 +128,18 @@ def parse_args() -> argparse.Namespace:
                                          max(args.max_reach_m, args.max_step_m), args.smooth_window)
         except ValueError as exc:
             parser.error(str(exc))
+        args.obstacle_settings = None
+        if args.obstacles:
+            if args.tape_planner != "ground":
+                parser.error("--obstacles needs --tape-planner ground")
+            from obstacles import ObstacleSettings
+            try:
+                args.obstacle_settings = ObstacleSettings(clearance_m=args.obstacle_clearance_cm / 100,
+                                                          use_parallax=args.obstacle_parallax)
+            except ValueError as exc:
+                parser.error(str(exc))
+        elif args.obstacle_parallax:
+            parser.error("--obstacle-parallax needs --obstacles")
     if args.stream:
         from urllib.parse import urlsplit
         url = urlsplit(args.stream)
