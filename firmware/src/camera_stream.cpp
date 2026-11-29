@@ -70,6 +70,9 @@ bool initializeCamera() {
   return true;
 }
 
+// False when no camera answered at startup; Wi-Fi and driving still run.
+static bool cameraReady = false;
+
 // Runs when a client opens /stream
 esp_err_t streamHandler(httpd_req_t* request) {
   // Browser navigation opens the labelled viewer. Image and OpenCV clients
@@ -82,6 +85,11 @@ esp_err_t streamHandler(httpd_req_t* request) {
     httpd_resp_set_hdr(request, "Location", location.c_str());
     httpd_resp_set_hdr(request, "Vary", "Accept");
     return httpd_resp_send(request, nullptr, 0);
+  }
+  if (!cameraReady) {
+    httpd_resp_set_status(request, "503 Service Unavailable");
+    httpd_resp_set_type(request, "text/plain");
+    return httpd_resp_sendstr(request, "Camera not available");
   }
   esp_err_t result = httpd_resp_set_type(
       request,
@@ -281,10 +289,11 @@ bool startStreamingServer() {
 
 
 bool startCameraStreaming() {
-  // Camera frame buffers are allocated in PSRAM, so fail before Wi-Fi startup.
-  if (!psramFound() || !initializeCamera()) {
-    Serial.println("Camera or PSRAM initialization failed");
-    return false;
+  // Camera frame buffers are allocated in PSRAM. A missing or failed camera
+  // only disables video: Wi-Fi, status pages and remote control still start.
+  cameraReady = psramFound() && initializeCamera();
+  if (!cameraReady) {
+    Serial.println("Camera or PSRAM initialization failed; continuing without video");
   }
 
   // The computer joins this access point for both video and motor commands.
@@ -299,8 +308,14 @@ bool startCameraStreaming() {
     return false;
   }
 
-  Serial.print("Stream ready: http://");
-  Serial.print(WiFi.softAPIP());
-  Serial.println("/stream");
+  if (cameraReady) {
+    Serial.print("Stream ready: http://");
+    Serial.print(WiFi.softAPIP());
+    Serial.println("/stream");
+  } else {
+    Serial.print("Wi-Fi PEO-Camera ready without camera; status at http://");
+    Serial.print(WiFi.softAPIP());
+    Serial.println(":81/");
+  }
   return true;
 }
