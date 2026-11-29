@@ -34,7 +34,7 @@ def run(args) -> None:
     fusion_settings = None
     if args.stream:
         from live_capture import LiveCapture
-        capture = LiveCapture(source, args.stream_timeout_ms, args.max_frame_age_ms)
+        capture = LiveCapture(source, args.stream_timeout_ms, args.max_frame_age_ms, args.drive_host)
     else:
         capture = cv2.VideoCapture(str(source))
     writer = None

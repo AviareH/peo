@@ -15,6 +15,8 @@ def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Run obstacle detection on a video or live HTTP camera stream.")
     parser.add_argument("video", nargs="?", type=Path, help="MOV/MP4 file; omit for file picker")
     parser.add_argument("--stream", help="HTTP(S) MJPEG URL, e.g. http://192.168.4.1/stream")
+    parser.add_argument("--drive-host", default="192.168.4.2",
+                        help="Motor board address for commands, drive mode and encoders (default 192.168.4.2)")
     parser.add_argument("--stream-timeout-ms", type=int, default=8000,
                         help="Live connection/read timeout (default: 8000 ms)")
     parser.add_argument("--max-frame-age-ms", type=int, default=2000,

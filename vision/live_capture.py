@@ -9,13 +9,20 @@ import cv2
 
 
 class ModeMonitor:
-    """Read the ESP32 status server independently of frame and control timing."""
+    """Read the drive mode from a status server independently of frame and control timing.
 
-    def __init__(self, stream_url):
+    With mode_host the mode comes from that board's port 81 (the motor board in the
+    two-board setup); otherwise from the stream host's next port, as on one board.
+    """
+
+    def __init__(self, stream_url, mode_host=None):
         url = urlsplit(stream_url)
-        connection = HTTPSConnection if url.scheme == "https" else HTTPConnection
-        port = (url.port or connection.default_port) + 1
-        self._connection = connection(url.hostname, port, timeout=.5)
+        if mode_host:
+            self._connection = HTTPConnection(mode_host, 81, timeout=.5)
+        else:
+            connection = HTTPSConnection if url.scheme == "https" else HTTPConnection
+            port = (url.port or connection.default_port) + 1
+            self._connection = connection(url.hostname, port, timeout=.5)
         self._sample = ("UNKNOWN", 0.)
         self._closed = threading.Event()
         self._thread = threading.Thread(target=self._poll, daemon=True)
@@ -48,7 +55,7 @@ class ModeMonitor:
 
 
 class LiveCapture:
-    def __init__(self, url: str, timeout_ms: int, max_age_ms: int):
+    def __init__(self, url: str, timeout_ms: int, max_age_ms: int, mode_host: str | None = None):
         self.timeout = timeout_ms / 1000
         self.max_age = max_age_ms / 1000
         self.received_at = 0.0
@@ -67,7 +74,7 @@ class LiveCapture:
             self._capture.release()
             raise ValueError("Cannot open camera stream. Join PEO-Camera, close other stream viewers, "
                              "and check the URL.")
-        self._mode_monitor = ModeMonitor(url)
+        self._mode_monitor = ModeMonitor(url, mode_host)
         self._thread = threading.Thread(target=self._receive, daemon=True)
         self._thread.start()
 

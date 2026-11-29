@@ -2,9 +2,14 @@
 
 Laptop-side camera processing and path estimation for PEO CV. 99% vibecoded
 
-## Connect to the ESP32
+## Connect to the robot
 
-1. Power ESP32
+The robot has two ESP32s (see [firmware/README.md](../firmware/README.md)): the camera board at
+`192.168.4.1` hosts **PEO-Camera** and the video stream, and the motor board at `192.168.4.2`
+takes commands and reports the drive mode and encoders. Vision reads video from `--stream` and
+sends commands, polls `/mode` and records encoders at `--drive-host` (default `192.168.4.2`).
+
+1. Power the camera board, then the motor board.
 2. Connect the laptop to **PEO-Camera**, password **peocamera123**.
 3. Close any browser tab viewing the camera stream.
 4. Run from the repository root:
@@ -46,7 +51,7 @@ Add `--record-raw` to a live tape run to also save the unprocessed camera frames
 
 ### Black box for autonomous runs
 
-Every live tape run with `--actuate-encoders` or `--actuate` records a black box in `vision/outputs/blackbox/esp32_<time>_blackbox.jsonl`. Add `--blackbox` to record one during a dry run too. On one shared clock it logs what vision decided each frame (reason, turn, drive, armed), every packet sent to the ESP32 and every reply (move number, requested turn/drive, RUNNING/DONE/STOPPED/FAULT), and both encoder counts from `http://192.168.4.1:81/encoders` 20 times a second. The run's detections log names its black box file.
+Every live tape run with `--actuate-encoders` or `--actuate` records a black box in `vision/outputs/blackbox/esp32_<time>_blackbox.jsonl`. Add `--blackbox` to record one during a dry run too. On one shared clock it logs what vision decided each frame (reason, turn, drive, armed), every packet sent to the ESP32 and every reply (move number, requested turn/drive, RUNNING/DONE/STOPPED/FAULT), and both encoder counts from the motor board's `http://192.168.4.2:81/encoders` 20 times a second. The run's detections log names its black box file.
 
 Turn a recording into a report (written next to it as `.html`; with no file it uses the newest):
 
@@ -153,7 +158,7 @@ Frame records include the paired inside-edge samples (`left_edge_px` and `right_
 
 In **DRY RUN / NOT SENT**, the mock sink replaces its single slot on each publication, rejects expired movements and receives a final STOP on input end, failure or shutdown. A replay decoder can report the same read failure for EOF and truncated input. JSONL is a history of proposals.
 
-The live overlay and frame records show the ESP32's latest reported drive mode. The preview polls the stream host at the next TCP port (`/mode`, normally port 81) on a background thread. Missing or stale status shows **UNKNOWN**. The mode reflects the board at status read time. Replay has no live board mode.
+The live overlay and frame records show the ESP32's latest reported drive mode. The preview polls `/mode` on the motor board (`--drive-host`, port 81) on a background thread. Missing or stale status shows **UNKNOWN**. The mode reflects the board at status read time. Replay has no live board mode.
 
 ### Drive from live tape
 

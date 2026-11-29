@@ -7,7 +7,6 @@ import json
 import math
 from pathlib import Path
 import time
-from urllib.parse import urlsplit
 from uuid import uuid4
 
 import cv2
@@ -49,7 +48,7 @@ def run_tape(args, source, sink=None):
             from blackbox import BlackBox
             stamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
             blackbox = BlackBox(args.output_dir / "blackbox" / f"esp32_{stamp}_blackbox.jsonl",
-                                urlsplit(source).hostname)
+                                args.drive_host)
             # Registered first so it closes last, after the final STOP is sent and logged.
             resources.callback(blackbox.close)
             blackbox.record("note", event="start", actuation=actuate, encoders=bool(args.actuate_encoders),
@@ -57,7 +56,7 @@ def run_tape(args, source, sink=None):
             print(f"Black box: {blackbox.path}")
         if actuate:
             from esp32_drive import Esp32DriveSink
-            sink = Esp32DriveSink(urlsplit(source).hostname, *(args.actuate or ()),
+            sink = Esp32DriveSink(args.drive_host, *(args.actuate or ()),
                                   recorder=blackbox.record if blackbox else None)
             resources.callback(sink.close)
         elif sink is None:
@@ -86,10 +85,10 @@ def run_tape(args, source, sink=None):
                                                 rotate=cal.rotate) if cal else None,
                          calibration_error=detail, rotate=args.rotate, max_width=args.max_width,
                          debug=args.debug, start_seconds=args.start_seconds,
-                         tape_planner=args.tape_planner,
+                         tape_planner=args.tape_planner, drive_host=args.drive_host if live else None,
                          blackbox_file=str(blackbox.path) if blackbox else None)
             reason = "source_failure"
-            capture = (LiveCapture(source, args.stream_timeout_ms, args.max_frame_age_ms)
+            capture = (LiveCapture(source, args.stream_timeout_ms, args.max_frame_age_ms, args.drive_host)
                        if live else cv2.VideoCapture(str(source)))
             resources.callback(capture.release)
             fps, raw = start_capture(capture, args.start_seconds, live=live, auto_orientation=False)
