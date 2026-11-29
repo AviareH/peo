@@ -53,8 +53,17 @@ def parse_reply(packet: bytes):
         return None
 
 
-def enc_packet(sequence, session, move, turn_mrad, drive_mm):
-    return f"ENC,{sequence},{session},{move},{turn_mrad},{drive_mm}".encode("ascii")
+def enc_packet(sequence, session, move, turn_mrad, drive_mm, tag="ENC"):
+    """ENC moves are in mrad / mm (encoders); CV moves are in milliseconds of motor time."""
+    return f"{tag},{sequence},{session},{move},{turn_mrad},{drive_mm}".encode("ascii")
+
+
+MAX_TIMED_MS = 1500                 # firmware limit for one timed phase
+
+
+def timed_scale(duration_ms, measured):
+    """Milliseconds per metre (measured in m) or per radian (measured in rad) for --actuate."""
+    return duration_ms / measured
 
 
 def summarise(start, done, settled, turn_mrad, drive_mm, cpm, track_mm):
@@ -125,11 +134,11 @@ class Robot:
         raise RuntimeError("No reply from the ESP32 on UDP 4210. Is the laptop on PEO-Camera "
                            "and is the controller sender running in AUTONOMOUS?")
 
-    def move(self, session, move_id, turn_mrad, drive_mm, limit_s=6.):
+    def move(self, session, move_id, turn_mrad, drive_mm, limit_s=6., tag="ENC"):
         started = time.monotonic()
         last = None
         while time.monotonic() - started < limit_s:
-            reply = self.exchange(enc_packet(self._next_sequence(), session, move_id, turn_mrad, drive_mm))
+            reply = self.exchange(enc_packet(self._next_sequence(), session, move_id, turn_mrad, drive_mm, tag))
             if reply:
                 last = reply
                 if reply["session"] != session:
@@ -187,8 +196,14 @@ def main():
                         help="Encoder wheel track width the firmware was built with (default 210)")
     parser.add_argument("--measured-mm", type=float, help="Tape-measured distance for a drive")
     parser.add_argument("--measured-deg", type=float, help="Measured rotation for a turn (+ left)")
+    action.add_argument("--drive-ms", type=int, metavar="MS",
+                        help=f"Timed drive, no encoders: run both sides forward this long (1..{MAX_TIMED_MS})")
+    action.add_argument("--turn-ms", type=int, metavar="MS",
+                        help=f"Timed turn in place, no encoders: + left / - right (1..{MAX_TIMED_MS})")
     parser.add_argument("--no-prompt", action="store_true", help="Do not ask for measurements")
     args = parser.parse_args()
+    if args.drive_ms is not None or args.turn_ms is not None:
+        return timed(args, parser)
 
     drive_mm = args.drive or 0
     turn_mrad = round(math.radians(args.turn) * 1000) if args.turn is not None else 0
@@ -242,6 +257,41 @@ def main():
         if measured:
             print(f"  Effective track width for turns: {effective_track_mm(args.track_mm, r['encoder_deg'], measured):.0f} mm "
                   f"(firmware uses {args.track_mm:.0f} mm)")
+
+
+def timed(args, parser):
+    """Timed move (what --actuate uses): measure the result to get ms per metre or per radian."""
+    drive_ms = args.drive_ms or 0
+    turn_ms = args.turn_ms or 0
+    if not 0 < abs(drive_ms or turn_ms) <= MAX_TIMED_MS or drive_ms < 0:
+        parser.error(f"Timed moves must be 1..{MAX_TIMED_MS} ms (turns may be negative for right)")
+    robot = Robot(args.host)
+    mode = robot.mode()
+    if mode != "AUTONOMOUS":
+        raise SystemExit(f"Robot is in {mode}. Run the controller sender and press Share for AUTONOMOUS first.")
+    status = robot.status()
+    if status["session"] <= 0 or status["state"] not in ("IDLE", "DONE", "STOPPED"):
+        raise SystemExit(f"Robot is not ready for a move (session {status['session']}, state {status['state']}).")
+    what = f"drive for {drive_ms} ms" if drive_ms else f"turn {'left' if turn_ms > 0 else 'right'} for {abs(turn_ms)} ms"
+    print(f"Sending timed {what} (move {status['move'] + 1}); Share on the controller stops it.")
+    try:
+        state, seconds = robot.move(status["session"], status["move"] + 1, turn_ms, drive_ms, tag="CV")
+    except KeyboardInterrupt:
+        robot.stop(status["session"], status["move"] + 2)
+        raise SystemExit("Stopped.")
+    print(f"\nResult: {state} after {seconds:.2f} s")
+    if args.no_prompt:
+        return
+    if drive_ms:
+        measured = args.measured_mm or ask_number("  Tape-measured distance in mm (Enter to skip): ")
+        if measured:
+            scale = timed_scale(drive_ms, measured / 1000)
+            print(f"  DRIVE_MS_PER_M = {scale:.0f}  ({measured / drive_ms * 1000:.0f} mm/s)")
+    else:
+        measured = args.measured_deg or ask_number("  Measured rotation in degrees, size only (Enter to skip): ")
+        if measured:
+            scale = timed_scale(abs(turn_ms), math.radians(abs(measured)))
+            print(f"  TURN_MS_PER_RAD = {scale:.0f}  ({abs(measured) / abs(turn_ms) * 1000:.0f} deg/s)")
 
 
 if __name__ == "__main__":

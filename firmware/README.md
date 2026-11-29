@@ -175,6 +175,19 @@ test. After a drive, type the tape-measured distance to get counts per metre
 for `encoder_config.h`; after a turn, type the measured angle to get the
 effective track width for turns. One move is limited to 300 mm and 40 degrees.
 
+### Without encoders: timed moves
+
+`--drive-ms` and `--turn-ms` send a timed move (both sides at autonomous speed
+for that long), the kind `run.py --actuate TURN_MS_PER_RAD DRIVE_MS_PER_M`
+uses. Measure the result when asked and it prints the number to pass. Use a
+duration close to a real move (about 30 cm or 30 degrees), because the motors
+ramp up and down, so short moves go relatively less far.
+
+```powershell
+.\vision\.venv\Scripts\python.exe firmware\host\move_test.py --drive-ms 1000
+.\vision\.venv\Scripts\python.exe firmware\host\move_test.py --turn-ms -600
+```
+
 `http://192.168.4.2:81/link` shows controller link quality since boot: how
 often packets were over 100 ms apart, the longest gap, and how many times the
 150 ms timeout stopped the robot. Each timeout is also printed on the serial
