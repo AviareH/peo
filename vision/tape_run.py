@@ -39,6 +39,13 @@ def obstacle_summary(route, points=False):
         nearest = [round(float(v), 3) for v in view.points[i]]
     summary = dict(obstacle_status=route.obstacle_status, obstacle_cells=len(view.points),
                    obstacle_nearest_m=nearest, detour_m=None if route.detour is None else round(route.detour, 3),
+                   avoidance_state=route.avoidance_state,
+                   avoidance_initial_offset_m=route.avoidance_initial_offset,
+                   avoidance_target_m=route.avoidance_target, avoidance_side=route.avoidance_side,
+                   obstacle_footprints_mm=[
+                       dict(x=round(item.x_obs_mm, 1), z=round(item.z_obs_mm, 1),
+                            width=round(item.width_mm, 1), height=round(item.height_mm, 1))
+                       for item in view.footprints],
                    odometry=view.odometry,
                    moved_m=None if view.moved is None else [round(v, 4) for v in view.moved])
     if points:
@@ -85,7 +92,8 @@ def run_tape(args, source, sink=None):
     count = 0
     recovery = SingleLineRecovery()
     obstacle_settings = getattr(args, "obstacle_settings", None)
-    ground = GroundPlanner(obstacles=obstacle_settings) if args.tape_planner == "ground" else None
+    ground = GroundPlanner(obstacles=obstacle_settings, mirrored_return=servo) \
+        if args.tape_planner == "ground" else None
     controller = None
     if servo:
         from servo import ServoController, ServoSettings
@@ -208,6 +216,8 @@ def run_tape(args, source, sink=None):
                     candidate = candidate.stop("stale_frame")
                 if controller is not None:
                     command = servo_command(controller, ground_route, candidate, armed, now)
+                    if ground is not None and command.reason in ("mirror_return_complete", "actuation_disarmed"):
+                        ground.complete_avoidance_return()
                 drive_mode = capture.drive_mode if live else None
                 overlay = render_tape(frame, route, candidate, cal, args.tape_settings,
                                       processing_ms, (now-received)*1000, args.debug, armed,
@@ -245,6 +255,8 @@ def run_tape(args, source, sink=None):
                 if controller is not None and actuate:
                     if armed != was_armed:
                         command = servo_command(controller, ground_route, candidate, armed, time.monotonic())
+                        if ground is not None and command.reason in ("mirror_return_complete", "actuation_disarmed"):
+                            ground.complete_avoidance_return()
                     if actuate and not armed:
                         stopped = sink.publish(candidate.stop("actuation_disarmed"), command)
                         published = candidate.stop("stale_frame") if stopped.reason == "stale_frame" else candidate

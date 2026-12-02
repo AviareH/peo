@@ -1,4 +1,4 @@
-"""Run dry-run obstacle detection on recorded video or a live camera stream."""
+"""Dispatch tape runs to their calibrated planner/command loop; other modes stay dry-run."""
 
 import json
 import sys

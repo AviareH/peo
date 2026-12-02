@@ -53,17 +53,25 @@ def fit_ground(floor, inverse_depth, tolerance):
     return expected.astype(np.float32), fraction
 
 
-def fuse_floor_depth(floor_mask, depth_values, confidence=None, settings=None):
+def fuse_floor_depth(floor_mask, depth_values, confidence=None, settings=None, obstacle_mask=None):
     settings = settings or FusionSettings()
     if floor_mask.shape != depth_values.shape:
         raise ValueError("Floor and depth outputs must have matching image coordinates.")
     floor = floor_mask != 0
+    if obstacle_mask is None:
+        obstacle = np.zeros(floor.shape, bool)
+    else:
+        if obstacle_mask.shape != floor.shape:
+            raise ValueError("Obstacle and floor masks must have matching image coordinates.")
+        obstacle = obstacle_mask != 0
+    floor &= ~obstacle
     valid = np.isfinite(depth_values)
     empty = np.zeros(floor.shape, bool)
 
     def unavailable(status, fit_fraction=0.):
         return dict(mask=empty.copy(), cost=np.zeros(floor.shape, np.float32),
-                    rejected=floor.copy(), status=status, fit_fraction=fit_fraction, settings=asdict(settings))
+                    rejected=(floor | obstacle).copy(), obstacle_mask=obstacle.copy(),
+                    status=status, fit_fraction=fit_fraction, settings=asdict(settings))
 
     if not valid.any():
         return unavailable("DEPTH UNAVAILABLE")
@@ -95,5 +103,6 @@ def fuse_floor_depth(floor_mask, depth_values, confidence=None, settings=None):
         if confidence.shape != floor.shape:
             raise ValueError("Confidence and floor masks must have matching shapes.")
         cost += .5 * (1 - np.clip(np.nan_to_num(confidence, nan=0), 0, 1))
-    return dict(mask=eligible, cost=cost.astype(np.float32), rejected=floor & ~eligible,
+    return dict(mask=eligible, cost=cost.astype(np.float32), rejected=(floor & ~eligible) | obstacle,
+                obstacle_mask=obstacle.copy(),
                 status="FUSED FLOOR + DEPTH", fit_fraction=fraction, settings=asdict(settings))

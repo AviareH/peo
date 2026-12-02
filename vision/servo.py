@@ -125,6 +125,14 @@ class WheelCommand:
     steer_deg: float | None = None
     remaining_deg: float | None = None   # corner: new lane heading still to turn
     pivot_m: float | None = None
+    avoidance_state: str | None = None
+    avoidance_index: int | None = None
+    mirrored: bool = False
+    duration_s: float | None = None
+    executed_index: int | None = None
+    executed_left_pwm: int | None = None
+    executed_right_pwm: int | None = None
+    executed_duration_s: float | None = None
 
     @property
     def moving(self):
@@ -134,7 +142,14 @@ class WheelCommand:
         return dict(left_pwm=self.left, right_pwm=self.right, servo_phase=self.phase, servo_reason=self.reason,
                     steer_deg=None if self.steer_deg is None else round(self.steer_deg, 2),
                     remaining_deg=None if self.remaining_deg is None else round(self.remaining_deg, 2),
-                    pivot_m=None if self.pivot_m is None else round(self.pivot_m, 3))
+                    pivot_m=None if self.pivot_m is None else round(self.pivot_m, 3),
+                    avoidance_state=self.avoidance_state, avoidance_index=self.avoidance_index,
+                    mirrored=self.mirrored,
+                    duration_s=None if self.duration_s is None else round(self.duration_s, 4),
+                    executed_index=self.executed_index, executed_left_pwm=self.executed_left_pwm,
+                    executed_right_pwm=self.executed_right_pwm,
+                    executed_duration_s=(None if self.executed_duration_s is None
+                                         else round(self.executed_duration_s, 4)))
 
 
 # Planner modes and reasons that never move the robot.
@@ -168,6 +183,10 @@ class ServoController:
     _settle_until: float = field(default=-math.inf, init=False)
     _spin_since: float | None = field(default=None, init=False)
     _fault: str | None = field(default=None, init=False)     # latched stop until reset (re-arm)
+    _avoidance_state: str = field(default="CLEAR", init=False)
+    _avoidance_commands: list = field(default_factory=list, init=False, repr=False)
+    _mirror_index: int = field(default=-1, init=False)
+    _mirror_remaining: float = field(default=0., init=False)
 
     # ---------------------------------------------------------------- public
 
@@ -176,6 +195,8 @@ class ServoController:
         self._corner, self._pivot, self._pivot_t, self._spinning = None, None, None, False
         self._settle_until = -math.inf
         self._spin_since, self._fault = None, None
+        self._avoidance_state, self._avoidance_commands = "CLEAR", []
+        self._mirror_index, self._mirror_remaining = -1, 0.
 
     def stop(self, reason, now=None, keep_state=True):
         """Zero both sides now. Corner state survives a brief stale frame unless told otherwise."""
@@ -198,6 +219,12 @@ class ServoController:
         mode, reason = route.mode, route.reason
         if mode in STOP_MODES or route.heading is None:
             return self.stop(reason or mode)
+        avoidance_state = getattr(route, "avoidance_state", "CLEAR")
+        if avoidance_state in ("AVOID_SHIFT", "PASS_OBSTACLE", "MIRROR_RETURN"):
+            return self._avoidance(route, now, avoidance_state)
+        if self._avoidance_state != "CLEAR":
+            self._avoidance_state, self._avoidance_commands = "CLEAR", []
+            self._mirror_index, self._mirror_remaining = -1, 0.
         if mode == "turn" and reason == "corner_turn" and now < self._settle_until + self.cfg.no_corner_after_s:
             # Just finished a corner: the planner's leftover turn is the timed turn's error,
             # not another corner. Lane following corrects it.
@@ -281,9 +308,11 @@ class ServoController:
         outer = min(cfg.max_pwm, inner + diff)
         return (inner, outer) if delta >= 0 else (outer, inner)
 
-    def _follow(self, route, now, track_pivot=True):
+    def _follow(self, route, now, track_pivot=True, centre_override=False):
         cfg = self.cfg
         heading, centre, cross = route.heading, route.centre, route.cross_ahead
+        if centre_override is not False:
+            centre = centre_override
         phase = "approach" if route.mode == "approach" else "follow"
         if now < self._settle_until and abs(heading) > math.pi / 4:
             # Just out of a corner and the planner still reports the old lane: the
@@ -331,6 +360,53 @@ class ServoController:
         self._spin_since = None
         left, right = self._split(base, delta)
         return self._output(left, right, phase, route.reason or phase, **extra)
+
+    def _avoidance(self, route, now, state):
+        if state == "MIRROR_RETURN" and route.obstacle_status == "detour":
+            return self._halt("obstacle_during_mirror_return", avoidance_state=state)
+        executed = None
+        if self._avoidance_state == "AVOID_SHIFT" and self._dt > 0:
+            self._avoidance_commands.append((self._left, self._right, self._dt))
+            executed = (len(self._avoidance_commands) - 1, self._left, self._right, self._dt)
+        if state == "AVOID_SHIFT":
+            if self._avoidance_state != state:
+                self._avoidance_commands = []
+            self._avoidance_state = state
+            command = self._follow(route, now, track_pivot=False)
+            return self._avoidance_command(command, state, len(self._avoidance_commands), False, executed)
+        if state == "PASS_OBSTACLE":
+            self._avoidance_state = state
+            command = self._follow(route, now, track_pivot=False, centre_override=None)
+            return self._avoidance_command(command, state, len(self._avoidance_commands), False, executed)
+        if self._avoidance_state != "MIRROR_RETURN":
+            self._avoidance_state = state
+            self._mirror_index = len(self._avoidance_commands) - 1
+            self._mirror_remaining = (self._avoidance_commands[self._mirror_index][2]
+                                      if self._mirror_index >= 0 else 0.)
+        elif self._dt > 0 and self._mirror_index >= 0:
+            self._mirror_remaining -= self._dt
+            if self._mirror_remaining < -.025:
+                return self._latch("mirror_return_timing_gap", avoidance_state=state,
+                                   avoidance_index=self._mirror_index)
+        if self._mirror_index >= 0 and self._mirror_remaining <= 1e-9:
+            self._mirror_index -= 1
+            if self._mirror_index >= 0:
+                self._mirror_remaining = self._avoidance_commands[self._mirror_index][2]
+        if self._mirror_index < 0:
+            self._left = self._right = 0
+            return WheelCommand(0, 0, "return", "mirror_return_complete",
+                                avoidance_state=state, avoidance_index=0, mirrored=True, duration_s=0.)
+        left, right, duration = self._avoidance_commands[self._mirror_index]
+        self._left, self._right = right, left
+        return WheelCommand(self._left, self._right, "return", "mirrored_avoidance",
+                            avoidance_state=state, avoidance_index=self._mirror_index, mirrored=True,
+                            duration_s=duration)
+
+    def _avoidance_command(self, command, state, index, mirrored, executed=None):
+        return WheelCommand(command.left, command.right, command.phase, command.reason,
+                            command.steer_deg, command.remaining_deg, command.pivot_m,
+                            state, index, mirrored, self._dt,
+                            *(executed if executed is not None else (None, None, None, None)))
 
     def _avoid(self, route):
         left_m, forward_m = route.target

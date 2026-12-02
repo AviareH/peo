@@ -1,4 +1,4 @@
-"""Visual navigation suggestions only: no motor or sensor commands."""
+"""Visual navigation decisions and lane-relative avoidance state, without motor I/O."""
 
 from dataclasses import dataclass
 
@@ -11,6 +11,54 @@ from path_estimation import estimate_path, path_thickness, draw_corridor
 
 
 POTENTIAL_COLOUR = (255, 210, 0)  # Cyan: hypothetical repositioned origin.
+
+
+class AvoidanceStateMachine:
+    """Track a visually measured lateral shift, pass, and exact mirrored return."""
+
+    def __init__(self, shift_tolerance_m=.04):
+        if shift_tolerance_m <= 0:
+            raise ValueError("shift_tolerance_m must be positive")
+        self.shift_tolerance_m = shift_tolerance_m
+        self.reset()
+
+    def reset(self):
+        self.state = "CLEAR"
+        self.initial_lane_offset = None
+        self.target_lateral = None
+        self.shift_delta = 0.
+        self.side = 0
+        self._line_follow_pending = False
+
+    def update(self, lane_centre, detour_target, obstacle_ahead):
+        if self.state == "LINE_FOLLOW":
+            if self._line_follow_pending:
+                self._line_follow_pending = False
+                if detour_target is None:
+                    return dict(state=self.state, initial_lane_offset=None,
+                                target_lateral=None, side=0)
+            self.reset()
+        if self.state == "CLEAR" and detour_target is not None:
+            self.initial_lane_offset = -float(lane_centre)
+            self.target_lateral = float(detour_target)
+            self.shift_delta = self.target_lateral - float(lane_centre)
+            self.side = 1 if self.shift_delta > 0 else -1
+            self.state = "AVOID_SHIFT"
+        if self.state == "AVOID_SHIFT":
+            shifted_centre = -self.initial_lane_offset - self.shift_delta
+            if abs(float(lane_centre) - shifted_centre) <= self.shift_tolerance_m:
+                self.state = "PASS_OBSTACLE"
+            elif not obstacle_ahead:
+                self.state = "MIRROR_RETURN"
+        elif self.state == "PASS_OBSTACLE" and not obstacle_ahead:
+            self.state = "MIRROR_RETURN"
+        return dict(state=self.state, initial_lane_offset=self.initial_lane_offset,
+                    target_lateral=self.target_lateral, side=self.side)
+
+    def complete_return(self):
+        self.reset()
+        self.state = "LINE_FOLLOW"
+        self._line_follow_pending = True
 
 
 @dataclass

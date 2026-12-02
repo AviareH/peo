@@ -29,7 +29,9 @@ import numpy as np
 from tape import TapeSettings, _color_masks
 from tape_geometry import Calibration, StepLimits
 from tape_proposal import Drive, Turn
-from obstacles import ObstacleDetector, ObstacleSettings, drive_clearance, lane_detour, turn_is_clear
+from obstacles import (ObstacleDetector, ObstacleSettings, corridor_overlap, drive_clearance,
+                       lane_detour, turn_is_clear)
+from navigation import AvoidanceStateMachine
 
 
 @dataclass(frozen=True)
@@ -96,6 +98,10 @@ class GroundRoute:
     obstacles: object = None                  # ObstacleView when obstacle avoidance is on
     obstacle_status: str = "off"              # off, clear, detour, blocked
     detour: float | None = None               # lateral offset driven to get round an obstacle
+    avoidance_state: str = "CLEAR"
+    avoidance_initial_offset: float | None = None
+    avoidance_target: float | None = None
+    avoidance_side: int = 0
 
 
 def _wrap(angle):
@@ -334,6 +340,7 @@ class GroundPlanner:
     """Per-frame planner with a little memory for corners. Never sends motion itself."""
     cfg: GroundSettings = field(default_factory=GroundSettings)
     obstacles: ObstacleSettings | None = None  # None: no obstacle detection (tape only)
+    mirrored_return: bool = False              # exact command replay is available in continuous servo mode
     heading: float | None = field(default=None, init=False)   # tracked lane heading (robot-relative)
     corner_dir: int = field(default=0, init=False)
     corner_vote: float = field(default=0.0, init=False)  # accumulated open-side evidence, + left
@@ -344,6 +351,7 @@ class GroundPlanner:
     _cal_id: int | None = field(default=None, init=False, repr=False)
     _detector: ObstacleDetector | None = field(default=None, init=False, repr=False)
     _side: int = field(default=0, init=False, repr=False)    # side of the current detour
+    _avoidance: AvoidanceStateMachine = field(default_factory=AvoidanceStateMachine, init=False, repr=False)
 
     def __post_init__(self):
         if self.obstacles is not None:
@@ -360,6 +368,11 @@ class GroundPlanner:
     def reset(self):
         self.heading, self.corner_dir, self.corner_pivot, self.corner_age = None, 0, None, 0
         self.corner_vote, self.turning = 0.0, False
+        self._avoidance.reset()
+        self._side = 0
+
+    def complete_avoidance_return(self):
+        self._avoidance.complete_return()
 
     def update(self, frame, cal: Calibration | None, tape: TapeSettings, limits: StepLimits) -> GroundRoute:
         mask = tape_mask(frame, tape)
@@ -376,7 +389,7 @@ class GroundPlanner:
         segments = extract_segments(bev, self._projector, self.cfg)
         route = GroundRoute("tracked", mask, bev, segments)
         if self._detector is not None:
-            route.obstacles = self._detector.update(frame, mask, self._projector)
+            route.obstacles = self._detector.update(frame, mask, self._projector, segments)
             route.obstacle_status = "clear"
         return self._plan(route, limits)
 
@@ -541,16 +554,57 @@ class GroundPlanner:
         n = np.array([d[1], -d[0]])
         if self.obstacles is not None and route.obstacles is not None:
             inside = inside_course(route.obstacles.points, route.segments, heading)
+            d, n = np.array([math.sin(heading), math.cos(heading)]), np.array([math.cos(heading), -math.sin(heading)])
+            lateral_points = inside @ n if len(inside) else np.zeros(0)
+            horizon = min(self.obstacles.max_range_m, route.cross_ahead) \
+                if route.cross_ahead is not None else self.obstacles.max_range_m
+            footprints = route.obstacles.footprints
+            if footprints:
+                active_hit = False
+                for footprint in footprints:
+                    point = np.array([[footprint.x_obs_mm, footprint.z_obs_mm]], float) / 1000
+                    if not len(inside_course(point, route.segments, heading)):
+                        continue
+                    forward = point[0, 0] * d[0] + point[0, 1] * d[1]
+                    lateral = (point[0, 0] * n[0] + point[0, 1] * n[1]) * 1000
+                    if (0 < forward < horizon and
+                            corridor_overlap(lateral, footprint.width_mm,
+                                             self.obstacles.clearance_margin_m * 1000)):
+                        active_hit = True
+                        break
+            else:
+                memory_width = max(0., float(np.ptp(lateral_points)) - 2 * self.obstacles.cell_m) \
+                    if len(lateral_points) else 0.
+                memory_centre = float(np.median(lateral_points)) if len(lateral_points) else 0.
+                memory_forward = inside @ d if len(inside) else np.zeros(0)
+                active_hit = (bool(len(inside)) and
+                              np.any((memory_forward > 0) & (memory_forward < horizon)) and
+                              corridor_overlap(memory_centre * 1000, memory_width * 1000,
+                                               self.obstacles.clearance_margin_m * 1000))
+            corridor_points = inside if active_hit else np.zeros((0, 2))
+            if self._avoidance.state != "CLEAR":
+                corridor_points = inside
             lateral, side, status = lane_detour(inside, heading, centre, route.cross_ahead,
-                                                self.obstacles, self._side)
+                                                self.obstacles, self._side) if len(corridor_points) else (
+                                                    centre, 0, "clear")
             route.obstacle_status = status
             self._side = side
             if status == "blocked":
                 route.mode = "blocked"
                 return self._stop(route, "obstacle_blocked")
-            if status == "detour":
+            if self.mirrored_return:
+                info = self._avoidance.update(centre, lateral if status == "detour" else None,
+                                              status == "detour")
+                route.avoidance_state = info["state"]
+                route.avoidance_initial_offset = info["initial_lane_offset"]
+                route.avoidance_target = info["target_lateral"]
+                route.avoidance_side = info["side"]
+                if route.avoidance_state == "AVOID_SHIFT":
+                    route.detour = lateral if status == "detour" else route.avoidance_target
+                    return self._detour(route, heading, route.detour, d, n, limits)
+            elif status == "detour":
                 route.detour = lateral
-                return self._detour(route, heading, lateral, d, n, limits)
+                return self._detour(route, heading, route.detour, d, n, limits)
         if abs(heading) > self.cfg.drive_heading_rad:
             return self._turn(route, heading, limits, "align_with_lane")
         target = centre * n + self.cfg.aim_m * d

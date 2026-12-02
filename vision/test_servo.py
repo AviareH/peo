@@ -240,6 +240,34 @@ class ServoTests(unittest.TestCase):
         plain = self.settle(route(centre=0.), 8)
         self.assertEqual(plain.left, plain.right)
 
+    def test_mirror_return_replays_shift_wheels_in_reverse_with_swapped_sides(self):
+        shifted = []
+        for _ in range(5):
+            r = route("avoid", heading=0., centre=0.)
+            r.detour, r.obstacle_status, r.avoidance_state = .12, "detour", "AVOID_SHIFT"
+            command = self.step(r)
+            shifted.append((command.left, command.right))
+        passing = route("follow", heading=0., centre=0.)
+        passing.avoidance_state, passing.obstacle_status = "PASS_OBSTACLE", "detour"
+        self.step(passing)
+        recorded = list(self.servo._avoidance_commands)
+
+        mirrored = []
+        return_segments = []
+        for _ in range(8):
+            returning = route("follow", heading=0., centre=0.)
+            returning.avoidance_state, returning.obstacle_status = "MIRROR_RETURN", "clear"
+            command = self.step(returning)
+            if command.reason == "mirror_return_complete":
+                break
+            mirrored.append((command.left, command.right))
+            return_segments.append((command.left, command.right, command.duration_s))
+        self.assertEqual(mirrored, [(right, left) for left, right in reversed(shifted)])
+        shift_integral = sum((right - left) * duration for left, right, duration in recorded)
+        return_integral = sum((right - left) * duration for left, right, duration in return_segments)
+        self.assertAlmostEqual(shift_integral + return_integral, 0.)
+        self.assertEqual(command.reason, "mirror_return_complete")
+
     def test_pivot_with_unknown_direction_stops(self):
         self.settle(route(cross_ahead=.8))
         command = self.step(route(cross_ahead=.47))
@@ -371,6 +399,19 @@ class VelocitySinkTests(unittest.TestCase):
         self.assertEqual(self.sent()[1:], (100, 0, 0))
         self.socket.close.assert_called_once()
         self.assertEqual(self.records[-1][1]["reason"], "close")
+
+    def test_udp_send_failure_is_reported_instead_of_silently_dropping_motion(self):
+        self.socket.send.side_effect = OSError("network down")
+        with self.assertRaisesRegex(OSError, "network down"):
+            self.publish()
+        self.assertEqual(self.sink.status["reason"], "udp_send_failed")
+        self.assertEqual(self.records[-1][0], "send_error")
+        self.socket.send.side_effect = None
+
+    def test_transient_udp_send_failure_retries_the_current_wheel_command(self):
+        self.socket.send.side_effect = [OSError("temporary"), None]
+        self.publish()
+        self.assertEqual(self.socket.send.call_count, 2)
 
 
 class ServoCliTests(unittest.TestCase):

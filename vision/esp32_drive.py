@@ -14,6 +14,18 @@ MAX_TURN_MS = 7000         # timed turns in place are slow (about 7 deg/s measur
 AUTONOMOUS_STATES = ("IDLE", "RUNNING", "DONE", "STOPPED", "FAULT")
 
 
+def _send_datagram(sock, packet):
+    for attempt in range(2):
+        try:
+            sent = sock.send(packet)
+            if isinstance(sent, int) and sent != len(packet):
+                raise OSError(f"Short UDP datagram send: {sent}/{len(packet)} bytes")
+            return
+        except OSError:
+            if attempt:
+                raise
+
+
 @dataclass(frozen=True)
 class Move:
     id: int
@@ -100,9 +112,11 @@ class Esp32DriveSink:
             self._record("send", tag=tag, seq=self._sequence, session=fields[0], move=fields[1],
                          turn=fields[2], drive=fields[3])
         try:
-            self._sock.send(packet)
-        except OSError:
-            pass  # The board also expires the independently supervised CV stream.
+            _send_datagram(self._sock, packet)
+        except OSError as exc:
+            if self._record:
+                self._record("send_error", tag=tag, seq=self._sequence, error=str(exc))
+            raise
 
     def _stop_move(self):
         if self._session and (self._pending or self._state == "RUNNING"):
@@ -238,9 +252,12 @@ class Esp32VelocitySink:
             self._record("send", tag="VEL", seq=self._sequence, session=session, move=0,
                          left=left, right=right, reason=reason)
         try:
-            self._sock.send(packet)
-        except OSError:
-            pass  # The board stops by itself when packets stop arriving.
+            _send_datagram(self._sock, packet)
+        except OSError as exc:
+            self.sent, self.sent_reason = (0, 0), "udp_send_failed"
+            if self._record:
+                self._record("send_error", tag="VEL", seq=self._sequence, error=str(exc))
+            raise
 
     def publish(self, proposal, command=None):
         """Send this frame's command (a servo WheelCommand, or None for zeros)."""

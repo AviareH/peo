@@ -65,7 +65,8 @@ def plan_frame(masks: PerceptionMasks, settings: PathSettings,
     if depth_result is not None:
         if depth_mode == "fused":
             from fusion import fuse_floor_depth
-            fusion = fuse_floor_depth(floor, depth_result["values"], confidence, fusion_settings)
+            fusion = fuse_floor_depth(floor, depth_result["values"], confidence, fusion_settings,
+                                      obstacle_mask=obstacles)
         else:
             fusion = dict(mask=floor != 0, cost=np.zeros(floor.shape, np.float32),
                           rejected=np.zeros(floor.shape, bool),

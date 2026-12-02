@@ -5,11 +5,25 @@ import cv2
 import numpy as np
 
 from navigation import (alternative_corridors, choose_decision, plan_navigation,
-                         draw_navigation, POTENTIAL_COLOUR)
+                         draw_navigation, POTENTIAL_COLOUR, AvoidanceStateMachine)
 from path_estimation import estimate_path
 
 
 class NavigationTests(unittest.TestCase):
+    def test_avoidance_state_machine_shifts_passes_and_requests_mirrored_return(self):
+        maneuver = AvoidanceStateMachine(shift_tolerance_m=.03)
+        first = maneuver.update(0., .25, True)
+        self.assertEqual(first["state"], "AVOID_SHIFT")
+        self.assertEqual(first["initial_lane_offset"], 0.)
+        self.assertEqual(first["side"], 1)
+        shifted = maneuver.update(-.25, None, True)
+        self.assertEqual(shifted["state"], "PASS_OBSTACLE")
+        returned = maneuver.update(-.25, None, False)
+        self.assertEqual(returned["state"], "MIRROR_RETURN")
+        maneuver.complete_return()
+        self.assertEqual(maneuver.update(-.25, None, False)["state"], "LINE_FOLLOW")
+        self.assertEqual(maneuver.update(-.25, None, False)["state"], "CLEAR")
+
     def test_off_origin_floor_is_shown_without_connecting_through_obstacle(self):
         floor = np.zeros((240, 320), bool)
         floor[:, :110] = True

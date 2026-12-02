@@ -8,7 +8,8 @@ import unittest
 import numpy as np
 
 from obstacle_sim import Box, Camera, Scene
-from obstacles import ObstacleDetector, ObstacleSettings, drive_clearance, lane_detour, turn_is_clear
+from obstacles import (ObstacleDetector, ObstacleSettings, corridor_overlap, drive_clearance,
+                       lane_detour, turn_is_clear)
 from tape import TapeSettings
 from tape_geometry import Calibration, StepLimits
 from tape_ground import GroundPlanner, GroundSettings, Projector, tape_mask
@@ -46,6 +47,14 @@ class SceneTests(unittest.TestCase):
         # (the safe side).
         self.assertAlmostEqual(view.points[:, 0].min(), -.225, delta=.07)
         self.assertAlmostEqual(view.points[:, 0].max(), .025, delta=.07)
+        self.assertTrue(view.footprints)
+        self.assertGreater(view.footprints[0].z_obs_mm, 0)
+
+    def test_blue_obstacle_between_blue_lines_is_not_excluded_as_tape(self):
+        blue_box = Box(.05, 1.3, .18, .20, .24, (200, 120, 40))
+        _, view, _ = self.drive([blue_box])
+        self.assertGreater(len(view.points), 0)
+        self.assertTrue(any(footprint.width_mm > 50 for footprint in view.footprints))
 
     def test_clear_floor_and_flat_marks_are_not_obstacles(self):
         flat = Box(-.05, 1.1, .20, .15, .002, (40, 40, 40))  # a dark mark painted on the floor
@@ -92,8 +101,20 @@ class SceneTests(unittest.TestCase):
         self.assertEqual(route.obstacle_status, "clear")
         self.assertEqual(route.reason, "lane_follow")
 
+    def test_planner_avoids_150_mm_footprint_but_ignores_200_mm_footprint(self):
+        overlapping = self.plan([Box(.15, 1.0, .06, .20, .24)])
+        outside = self.plan([Box(.20, 1.0, .06, .20, .24)])
+        self.assertEqual(overlapping.obstacle_status, "detour")
+        self.assertEqual(outside.obstacle_status, "clear")
+        self.assertEqual(outside.reason, "lane_follow")
+
 
 class DetourTests(unittest.TestCase):
+    def test_metric_corridor_gate_triggers_at_150_mm_but_not_200_mm(self):
+        self.assertTrue(corridor_overlap(150.))
+        self.assertFalse(corridor_overlap(200.))
+        self.assertTrue(corridor_overlap(200., width_mm=100.))
+
     def test_clear_lane_keeps_the_centre(self):
         self.assertEqual(lane_detour(np.zeros((0, 2)), 0., 0., None, CFG), (0., 0, "clear"))
         outside = np.array([[.70, .8]])  # beyond the tape, e.g. a chair leg

@@ -42,6 +42,10 @@ def parse_args() -> argparse.Namespace:
                            "objects; not yet checked on real footage)")
     tape.add_argument("--obstacle-clearance-cm", type=float, default=6.,
                       help="Gap kept between the robot body and an obstacle (default: 6)")
+    tape.add_argument("--obstacle-clearance-margin-mm", type=float, default=0.,
+                      help="Extra lateral trigger margin beyond the 325 mm robot width (default: 0)")
+    tape.add_argument("--obstacle-rear-reach-cm", type=float, default=24.,
+                      help="Distance from the robot turn centre to its rear edge (default: 24)")
     tape.add_argument("--blackbox", action="store_true",
                       help="Record vision commands, ESP32 replies and encoder counts for a live run "
                            "(always on with --actuate/--actuate-encoders)")
@@ -155,6 +159,8 @@ def parse_args() -> argparse.Namespace:
             from obstacles import ObstacleSettings
             try:
                 args.obstacle_settings = ObstacleSettings(clearance_m=args.obstacle_clearance_cm / 100,
+                                                          clearance_margin_m=args.obstacle_clearance_margin_mm / 1000,
+                                                          rear_reach_m=args.obstacle_rear_reach_cm / 100,
                                                           use_parallax=args.obstacle_parallax)
             except ValueError as exc:
                 parser.error(str(exc))

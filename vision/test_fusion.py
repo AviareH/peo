@@ -53,6 +53,15 @@ class FusionTests(unittest.TestCase):
         for invalid in (np.full_like(depth, np.nan), np.ones_like(depth)):
             self.assertFalse(fuse_floor_depth(floor, invalid)["mask"].any())
 
+    def test_explicit_obstacle_mask_is_removed_from_fused_free_floor(self):
+        floor, depth = self.scene()
+        obstacle = np.zeros_like(floor)
+        obstacle[45:70, 70:95] = True
+        fused = fuse_floor_depth(floor, depth, obstacle_mask=obstacle)
+        self.assertFalse(np.any(fused["mask"] & obstacle))
+        self.assertTrue(np.all(fused["rejected"][obstacle]))
+        np.testing.assert_array_equal(fused["obstacle_mask"], obstacle)
+
     def test_centre_gap_between_objects_is_reachable(self):
         floor, depth = self.scene()
         floor[:, :25] = False

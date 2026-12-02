@@ -23,7 +23,7 @@ so an obstacle is remembered after the camera can no longer see it, for
 example while driving past it.
 
 Planning helpers then pick a sideways offset in the lane that keeps the
-robot's body (31 cm wide, front 24 cm ahead of the turn centre) clear of the
+robot's body (32.5 cm wide, front 24 cm ahead of the turn centre) clear of the
 remembered obstacles, and check that each drive or turn in place is clear.
 
 Robot coordinates are [left_m, forward_m] from the turn centre, as in the
@@ -38,12 +38,28 @@ import cv2
 import numpy as np
 
 
+ROBOT_WIDTH_MM = 325.0
+HALF_WIDTH_MM = ROBOT_WIDTH_MM / 2
+CLEARANCE_MARGIN_MM = 0.0
+
+
+def corridor_overlap(x_obs_mm, width_mm=0., margin_mm=CLEARANCE_MARGIN_MM):
+    """Whether an obstacle footprint overlaps the robot-width forward corridor."""
+    if not all(math.isfinite(value) for value in (x_obs_mm, width_mm, margin_mm)):
+        return False
+    if width_mm < 0 or margin_mm < 0:
+        raise ValueError("Obstacle width and clearance margin must be non-negative")
+    return abs(x_obs_mm) - width_mm / 2 < HALF_WIDTH_MM + margin_mm
+
+
 @dataclass(frozen=True)
 class ObstacleSettings:
-    # Robot body, measured on the robot (2026-11-29).
-    robot_half_width_m: float = .155     # 31 cm at the widest point
+    # Robot body, including a configurable obstacle-trigger margin.
+    robot_half_width_m: float = HALF_WIDTH_MM / 1000
     front_reach_m: float = .24           # front edge ahead of the middle-wheel axle
+    rear_reach_m: float = .24            # pass is not complete until the rear clears the obstacle
     clearance_m: float = .06             # extra gap kept from obstacles (bumping is penalized)
+    clearance_margin_m: float = CLEARANCE_MARGIN_MM / 1000
     # Course.
     lane_width_m: float = .90
     lane_margin_m: float = .10           # objects this far past the tape still count as in the lane
@@ -76,7 +92,9 @@ class ObstacleSettings:
 
     def __post_init__(self):
         if not (0 < self.robot_half_width_m < self.lane_width_m / 2 and self.front_reach_m > 0
-                and self.clearance_m >= 0 and self.max_range_m > .5 and self.analysis_width >= 80
+                and self.rear_reach_m >= 0
+                and self.clearance_m >= 0 and self.clearance_margin_m >= 0
+                and self.max_range_m > .5 and self.analysis_width >= 80
                 and 0 < self.reference_fraction < .5 and 0 < self.floor_learn_rate <= 1
                 and 0 < self.novelty < 1 and self.cell_m > 0 and 0 < self.decay <= 1
                 and self.occupied > 0 and self.max_evidence >= self.occupied):
@@ -103,6 +121,16 @@ class ObstacleView:
     odometry: str = "none"                  # ok, lost, none
     parallax: bool = False                  # a parallax comparison ran this frame
     status: str = "clear"
+    footprints: tuple = ()                  # current frame: metric image-space obstacle bounds
+
+
+@dataclass(frozen=True)
+class ObstacleFootprint:
+    x_obs_mm: float
+    z_obs_mm: float
+    width_mm: float
+    height_mm: float
+    bbox_px: tuple[int, int, int, int]
 
 
 def _lab_bins(lab):
@@ -193,19 +221,21 @@ class ObstacleDetector:
 
     # ------------------------------------------------------------------- update
 
-    def update(self, frame, tape_mask, projector) -> ObstacleView:
+    def update(self, frame, tape_mask, projector, tape_segments=()) -> ObstacleView:
         cfg = self.cfg
         self._geometry(projector, frame.shape)
         small = cv2.resize(frame, self.small_size, interpolation=cv2.INTER_AREA)
-        tape = cv2.resize(tape_mask, self.small_size, interpolation=cv2.INTER_NEAREST)
-        # Far tape is faint and thin, and the tape detector may miss it: treat anything
-        # bluish as tape too (flat on the floor either way).
         hsv = cv2.cvtColor(small, cv2.COLOR_BGR2HSV)
         bluish = (hsv[..., 0] >= 88) & (hsv[..., 0] <= 140) & (hsv[..., 1] >= 30)
-        tape = cv2.dilate(((tape > 0) | bluish).astype(np.uint8), np.ones((5, 5), np.uint8)) > 0
+        blue_full = cv2.cvtColor(frame, cv2.COLOR_BGR2HSV)
+        blue_full = (((blue_full[..., 0] >= 88) & (blue_full[..., 0] <= 140)
+                      & (blue_full[..., 1] >= 30)) | (tape_mask > 0)).astype(np.uint8)
+        line_mask = self._line_exclusion(projector, frame.shape[:2], blue_full, tape_segments)
+        tape = cv2.resize(line_mask, self.small_size, interpolation=cv2.INTER_NEAREST) > 0
+        tape = cv2.dilate(tape.astype(np.uint8), np.ones((3, 3), np.uint8)) > 0
 
         moved, odometry = self._odometry(frame)
-        appearance = self._appearance(small, tape)
+        appearance = self._appearance(small, tape, bluish)
         if cfg.use_parallax:
             parallax, compared = self._parallax(small)
         else:
@@ -215,9 +245,88 @@ class ObstacleDetector:
         contacts, contact_px, free = self._contacts(mask, parallax & ~appearance, small)
         self._remember(contacts, free)
         points = self.points()
+        footprints = self._footprints(mask)
         status = "obstacles" if len(points) else "clear"
         return ObstacleView(points, contacts, contact_px / self.scale if len(contact_px) else contact_px,
-                            (mask * 255).astype(np.uint8), moved, odometry, compared, status)
+                            (mask * 255).astype(np.uint8), moved, odometry, compared, status, footprints)
+
+    def _line_exclusion(self, projector, shape, blue, tape_segments):
+        """Exclude only calibrated, tape-width ground strips, never whole blue blobs."""
+        h, w = shape
+        lines = np.zeros((h, w), np.uint8)
+        half_width = (projector.cfg.tape_width_m + .02) / 2
+        for segment in tape_segments:
+            a, b = np.asarray(segment.a, float), np.asarray(segment.b, float)
+            delta = b - a
+            length = np.linalg.norm(delta)
+            if length < .15:
+                continue
+            normal = np.array([delta[1], -delta[0]]) / length
+            corners = [a + normal * half_width, b + normal * half_width,
+                       b - normal * half_width, a - normal * half_width]
+            pixels = [projector.robot_to_image(point) for point in corners]
+            if all(point is not None for point in pixels):
+                cv2.fillConvexPoly(lines, np.rint(pixels).astype(np.int32), 255)
+        if not tape_segments:
+            # Fallback for direct detector users: classify strips in bird's-eye
+            # coordinates by calibrated width and longitudinal continuity.
+            bev = projector.birdseye(blue)
+            close = cv2.morphologyEx(
+                bev, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_RECT, (9, 1)))
+            close = cv2.morphologyEx(
+                close, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_RECT, (1, 9)))
+            count, labels, stats, _ = cv2.connectedComponentsWithStats((close > 0).astype(np.uint8))
+            line_map = np.zeros_like(close)
+            for index in range(1, count):
+                x, y, width, height = stats[index, :4]
+                long_side, short_side = max(width, height), min(width, height)
+                centre = projector.map_to_robot([[x + width / 2, y + height / 2]])[0]
+                expected = projector.cfg.lane_width_m / 2 + projector.cfg.tape_width_m / 2
+                on_boundary = min(abs(centre[0] - expected), abs(centre[0] + expected)) <= .15
+                longitudinal = height >= width
+                if (on_boundary and longitudinal
+                        and long_side >= .18 / projector.cfg.resolution_m
+                        and short_side <= .10 / projector.cfg.resolution_m):
+                    line_map[labels == index] = 255
+            if line_map.any():
+                inverse = np.linalg.inv(projector.image_to_map)
+                lines = cv2.warpPerspective(line_map, inverse, (w, h), flags=cv2.INTER_NEAREST)
+        floor = projector.floor_mask(shape).astype(np.uint8) * 255
+        return cv2.bitwise_and(lines, floor)
+
+    def _footprints(self, mask):
+        cfg = self.cfg
+        count, labels, stats, _ = cv2.connectedComponentsWithStats(mask.astype(np.uint8), connectivity=8)
+        footprints = []
+        for index in range(1, count):
+            x, y, width, height, area = stats[index]
+            if area < cfg.min_blob_px or height < cfg.min_blob_rows:
+                continue
+            component = labels[y:y + height, x:x + width] == index
+            rows, cols = np.where(component)
+            rows, cols = rows + y, cols + x
+            bottom = rows.max()
+            bottom_cols = cols[rows == bottom]
+            ground = self.ground[bottom, bottom_cols]
+            ground = ground[np.isfinite(ground).all(axis=1)]
+            if len(ground) < 2:
+                continue
+            left, right = float(ground[:, 0].min()), float(ground[:, 0].max())
+            centre_px = (x + (x + width - 1)) / 2
+            centre_col = int(np.clip(round(centre_px), 0, self.ground.shape[1] - 1))
+            bottom_ground = self.ground[bottom, centre_col]
+            if not np.isfinite(bottom_ground).all():
+                bottom_ground = np.median(ground, axis=0)
+            top_ground = self.ground[y, centre_col]
+            height_m = abs(float(top_ground[1] - bottom_ground[1])) if np.isfinite(top_ground).all() else 0.
+            footprints.append(ObstacleFootprint(
+                x_obs_mm=(left + right) * 500,
+                z_obs_mm=float(bottom_ground[1] * 1000),
+                width_mm=(right - left) * 1000,
+                height_mm=height_m * 1000,
+                bbox_px=(int(round(x / self.scale)), int(round(y / self.scale)),
+                         int(round(width / self.scale)), int(round(height / self.scale)))))
+        return tuple(footprints)
 
     def points(self):
         """Remembered obstacle cells in the current robot frame."""
@@ -275,24 +384,24 @@ class ObstacleDetector:
 
     # ------------------------------------------------------------- appearance
 
-    def _appearance(self, small, tape):
+    def _appearance(self, small, tape, blue):
         cfg = self.cfg
         lab = cv2.cvtColor(cv2.GaussianBlur(small, (3, 3), 0), cv2.COLOR_BGR2Lab)
         # Floor brightness changes smoothly with distance and lighting (glare, falloff).
         # Compare each pixel's brightness with the rest of its row, which is mostly floor,
         # so only local differences count.
         lightness = lab[..., 0].astype(np.float32)
-        masked = np.where(self.view & ~tape, lightness, np.nan)
+        masked = np.where(self.view & ~tape & ~blue, lightness, np.nan)
         with warnings.catch_warnings():
             warnings.simplefilter("ignore", RuntimeWarning)  # rows with no floor view
             row = np.nanmedian(masked, axis=1)
         row = np.where(np.isfinite(row), row, 128)
         lab[..., 0] = np.clip(lightness - row[:, None] + 128, 0, 255).astype(np.uint8)
         bins = _lab_bins(lab)
-        reference = self.reference & ~tape
+        reference = self.reference & ~tape & ~blue
         if self.floor_hist is None:
             # First frame: the robot starts on clear floor, so learn from all of the near floor.
-            self.floor_hist = self._histogram(bins, self.near & ~tape)
+            self.floor_hist = self._histogram(bins, self.near & ~tape & ~blue)
         likelihood = self.floor_hist[bins]
         typical = np.median(likelihood[reference]) if reference.any() else likelihood.max()
         novel = (likelihood < cfg.novelty * typical) & self.view & ~tape
@@ -478,7 +587,7 @@ def lane_detour(points, heading, centre, cross_ahead, cfg: ObstacleSettings, pre
     u, v = points @ n, points @ d
     half = cfg.lane_width_m / 2
     horizon = min(cfg.max_range_m, cross_ahead) if cross_ahead else cfg.max_range_m
-    relevant = (v > -cfg.front_reach_m) & (v < horizon) & (np.abs(u - centre) <= half + cfg.lane_margin_m)
+    relevant = (v > -cfg.rear_reach_m) & (v < horizon) & (np.abs(u - centre) <= half + cfg.lane_margin_m)
     if not relevant.any():
         return centre, 0, "clear"
     r = cfg.radius_m
